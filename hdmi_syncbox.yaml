@@ -1,0 +1,713 @@
+# Action / Eurodomest HDMI Sync Box, 2nd generation (3225765, BK7238 T1-U).
+# Install this profile on the BK7238 Wi-Fi module.
+
+substitutions:
+  name: hdmi-syncbox
+  friendly_name: HDMI Sync Box
+
+  # Ambilight processing
+  ambilight_smoothing_ms: "45"  # Initial value of the HA slider (0 disables smoothing).
+  ambilight_gamma: "1.3"
+
+  # Strip layout. Stock strip with 28 zones.
+  strip_color_order: BRG
+  strip_leds_left: "7"
+  strip_leds_top: "14"
+  strip_leds_right: "7"
+  strip_leds_bottom: "0"       # Set 14 for the optional bottom edge.
+  # Viewed from the front: up the left edge, across the top, down the right edge.
+  strip_start_corner: bottom_left
+  strip_direction: clockwise
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  min_version: 2026.11.0
+  project:
+    name: vevsvevs.action_hdmi_syncbox
+    version: "1.0.0"
+  loop_interval: 2ms
+
+bk72xx:
+  board: generic-bk7238-tuya
+  framework:
+    version: recommended
+    loglevel: warn
+
+external_components:
+  - source:
+      type: local
+      path: components
+
+logger:
+  level: INFO
+  hardware_uart: UART1    # TX1 is P11. P0 drives the strip.
+  # Use network logs during normal use. Serial logging at 115200 can block the loop.
+  baud_rate: 0
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  power_save_mode: none
+  reboot_timeout: 0s
+  ap:
+    ssid: "${name}-fallback"
+    password: !secret syncbox_fallback_password
+
+captive_portal:
+
+api:
+  encryption:
+    key: !secret syncbox_api_key
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+
+web_server:
+  port: 80
+  version: 3
+  local: true
+  log: false
+  ota: false
+  sorting_groups:
+    - id: grp_control
+      name: "Control"
+      sorting_weight: 10
+    - id: grp_ambilight
+      name: "Ambilight"
+      sorting_weight: 20
+    - id: grp_picture
+      name: "HDMI"
+      sorting_weight: 30
+    - id: grp_color
+      name: "Color"
+      sorting_weight: 40
+    - id: grp_mounting
+      name: "HDMI Mounting"
+      sorting_weight: 50
+    - id: grp_sensors
+      name: "Sensors"
+      sorting_weight: 70
+    - id: grp_status
+      name: "Diagnostics"
+      sorting_weight: 80
+
+hdmi_syncbox:
+  id: box
+  enable_pin:
+    number: P24
+    inverted: true          # Physical low enables the strip.
+  color_order: ${strip_color_order}
+  udp_port: 5568
+  udp_timeout: 1s
+  # Interpolation requires 120 Hz, dithering 300 Hz. Smoothing is always available.
+  interpolation_switch:
+    name: "Ambilight interpolation"
+    web_server:
+      sorting_group_id: grp_ambilight
+      sorting_weight: 50
+  dithering_switch:
+    name: "Ambilight dithering"
+    web_server:
+      sorting_group_id: grp_ambilight
+      sorting_weight: 60
+  source_transition: 250ms
+  layout:
+    left: ${strip_leds_left}
+    top: ${strip_leds_top}
+    right: ${strip_leds_right}
+    bottom: ${strip_leds_bottom}
+    start_corner: ${strip_start_corner}
+    direction: ${strip_direction}
+  refresh_interval: 1s      # Resend an unchanged buffer. Set 0s to disable.
+  average_color:
+    name: "Average color"    # #RRGGBB, up to one update every 2s for Home Assistant automations.
+    entity_category: diagnostic
+    disabled_by_default: true
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 60
+  video:
+    enabled: true
+    spi_mode: 0
+    # Headerless input defaults. SBG2 supplies its own dimensions.
+    frame_size: 768
+    grid_width: 16
+    grid_height: 16
+    pixel_order: RGB
+    depth: 2                # Number of grid cells sampled inward from the edge.
+    inner_mix: 25%          # Light borrowed from the center of the image.
+    letterbox_detection: true
+    signal_timeout: 3s
+    log_frames: false
+  ambilight:
+    smoothing_ms: ${ambilight_smoothing_ms}
+    saturation: 1.5
+    brightness: 100%
+    black_level: 0
+    white_level: 255
+    white_balance:
+      red: 1.0
+      green: 1.0
+      blue: 0.85
+    gamma_correct: ${ambilight_gamma}
+  input_fps:
+    name: "Input FPS"
+    entity_category: diagnostic
+    disabled_by_default: true
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 40
+  hdmi_signal:
+    name: "HDMI signal"
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 10
+
+light:
+  - platform: hdmi_syncbox
+    id: strip
+    name: "TV Backlight"
+    web_server:
+      sorting_group_id: grp_control
+      sorting_weight: 10
+    default_transition_length: 250ms
+    gamma_correct: 1.0
+    restore_mode: RESTORE_DEFAULT_OFF
+    resume_effect: true
+    effects:
+      - hdmi_syncbox_video:
+          name: "Ambilight"
+      - addressable_rainbow:
+          name: "Rainbow"
+          speed: 10
+          width: 28
+      - addressable_rainbow:
+          name: "Rainbow fast"
+          speed: 40
+          width: 14
+      - addressable_color_wipe:
+          name: "Color wipe"
+          add_led_interval: 60ms
+          colors:
+            - red: 100%
+              green: 0%
+              blue: 0%
+              num_leds: 7
+            - red: 0%
+              green: 100%
+              blue: 0%
+              num_leds: 7
+            - red: 0%
+              green: 0%
+              blue: 100%
+              num_leds: 7
+            - red: 100%
+              green: 100%
+              blue: 0%
+              num_leds: 7
+      - addressable_scan:
+          name: "Scan"
+          move_interval: 40ms
+          scan_width: 3
+      - addressable_twinkle:
+          name: "Twinkle"
+          twinkle_probability: 8%
+          progress_interval: 4ms
+      - addressable_random_twinkle:
+          name: "Random twinkle"
+          twinkle_probability: 8%
+          progress_interval: 32ms
+      - addressable_fireworks:
+          name: "Fireworks"
+          update_interval: 32ms
+          spark_probability: 12%
+          use_random_color: true
+          fade_out_rate: 110
+      - addressable_flicker:
+          name: "Flicker"
+          update_interval: 16ms
+          intensity: 8%
+      - addressable_lambda:
+          name: "Breathing"
+          update_interval: 16ms
+          lambda: |-
+            static float phase = 0.0f;
+            phase += 0.025f;
+            float level = 0.15f + 0.85f * (0.5f + 0.5f * sinf(phase));
+            Color c = current_color;
+            it.all() = Color((uint8_t) (c.r * level), (uint8_t) (c.g * level), (uint8_t) (c.b * level));
+      - addressable_lambda:
+          name: "Wave"
+          update_interval: 30ms
+          lambda: |-
+            static uint8_t pos = 0;
+            pos++;
+            for (int i = 0; i < it.size(); i++) {
+              uint8_t v = (uint8_t) (128 + 127 * sinf((i * 24 + pos * 6) * 0.0245f));
+              Color c = current_color;
+              it[i] = Color((uint8_t) (c.r * v / 255), (uint8_t) (c.g * v / 255), (uint8_t) (c.b * v / 255));
+            }
+
+text_sensor:
+  - platform: template
+    id: current_ambilight_source
+    name: "Ambilight source"
+    entity_category: diagnostic
+    icon: mdi:video-switch
+    lambda: |-
+      const char *source = id(box).get_source();
+      if (id(current_ambilight_source).has_state() && id(current_ambilight_source).get_state() == source)
+        return {};
+      return {source};
+    update_interval: 500ms
+    web_server:
+      sorting_group_id: grp_status
+
+# Shared color calibration: use a white test screen for RGB gain, a black screen for
+# black level, and gray or colored screens for gamma and saturation.
+# Apply restored settings through on_value so the controls and device agree after reboot.
+number:
+  - platform: template
+    name: "HDMI: inner fill"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_picture
+      sorting_weight: 50
+    id: video_inner_mix
+    icon: mdi:blur-radial
+    optimistic: true
+    restore_value: true
+    initial_value: 25
+    min_value: 0
+    max_value: 40
+    step: 1
+    unit_of_measurement: "%"
+    on_value:
+      - lambda: id(box).set_inner_mix(x / 100.0f);
+  - platform: template
+    name: "HDMI: dim on dark center"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_picture
+      sorting_weight: 60
+    id: video_inner_dim
+    icon: mdi:brightness-4
+    optimistic: true
+    restore_value: true
+    initial_value: 50
+    min_value: 0
+    max_value: 100
+    step: 5
+    unit_of_measurement: "%"
+    on_value:
+      - lambda: id(box).set_inner_dim(x / 100.0f);   # 0 disables dimming. At 100%, edge brightness is limited by the center.
+  - platform: template
+    name: "Color: white balance R"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_color
+      sorting_weight: 10
+    id: wb_r
+    optimistic: true
+    restore_value: true
+    initial_value: 1.0
+    min_value: 0.5
+    max_value: 1.5
+    step: 0.02
+    on_value:
+      - lambda: id(box).set_wb_channel(0, x);
+  - platform: template
+    name: "Color: white balance G"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_color
+      sorting_weight: 20
+    id: wb_g
+    optimistic: true
+    restore_value: true
+    initial_value: 1.0
+    min_value: 0.5
+    max_value: 1.5
+    step: 0.02
+    on_value:
+      - lambda: id(box).set_wb_channel(1, x);
+  - platform: template
+    name: "Color: white balance B"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_color
+      sorting_weight: 30
+    id: wb_b
+    optimistic: true
+    restore_value: true
+    initial_value: 0.85
+    min_value: 0.5
+    max_value: 1.5
+    step: 0.02
+    on_value:
+      - lambda: id(box).set_wb_channel(2, x);
+  - platform: template
+    name: "Color: gamma"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_color
+      sorting_weight: 40
+    id: video_gamma
+    optimistic: true
+    restore_value: true
+    initial_value: ${ambilight_gamma}
+    min_value: 1.0
+    max_value: 2.6
+    step: 0.1
+    on_value:
+      - lambda: id(box).set_video_gamma(x);
+  - platform: template
+    name: "Color: level black"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_color
+      sorting_weight: 60
+    id: video_black
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 100
+    step: 1
+    on_value:
+      - lambda: id(box).set_video_black(x);
+  - platform: template
+    name: "Color: level white"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_color
+      sorting_weight: 70
+    id: video_white
+    optimistic: true
+    restore_value: true
+    initial_value: 255
+    min_value: 120
+    max_value: 255
+    step: 1
+    on_value:
+      - lambda: id(box).set_video_white(x);
+  - platform: template
+    name: "Ambilight brightness"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_ambilight
+      sorting_weight: 10
+    id: video_brightness
+    optimistic: true
+    restore_value: true
+    initial_value: 100
+    min_value: 5
+    max_value: 100
+    step: 5
+    unit_of_measurement: "%"
+    on_value:
+      - lambda: id(box).set_video_brightness(x / 100.0f);
+  - platform: template
+    name: "Ambilight smoothing"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_ambilight
+      sorting_weight: 20
+    id: ambilight_smoothing
+    optimistic: true
+    restore_value: true
+    initial_value: ${ambilight_smoothing_ms}
+    min_value: 0
+    max_value: 500
+    step: 5
+    unit_of_measurement: "ms"
+    on_value:
+      - lambda: id(box).set_smoothing_ms(x);
+  - platform: template
+    name: "Ambilight cut detection"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_ambilight
+      sorting_weight: 30
+    id: ambilight_cut_detection
+    optimistic: true
+    restore_value: true
+    initial_value: 5
+    min_value: 0
+    max_value: 10
+    step: 1
+    on_value:
+      - lambda: id(box).set_cut_detection(x);
+  - platform: template
+    name: "Ambilight cut boost"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_ambilight
+      sorting_weight: 40
+    id: ambilight_cut_boost
+    optimistic: true
+    restore_value: true
+    initial_value: 8
+    min_value: 0
+    max_value: 10
+    step: 1
+    on_value:
+      - lambda: id(box).set_cut_boost(x / 10.0f);
+  - platform: template
+    name: "Color: saturation"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_color
+      sorting_weight: 75
+    id: video_saturation
+    optimistic: true
+    restore_value: true
+    initial_value: 1.5
+    min_value: 0.5
+    max_value: 2.5
+    step: 0.1
+    on_value:
+      - lambda: id(box).set_saturation(x);
+  - platform: template
+    name: "HDMI: sampling depth"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_picture
+      sorting_weight: 40
+    id: video_depth
+    optimistic: true
+    restore_value: true
+    initial_value: 2
+    min_value: 1
+    max_value: 8
+    step: 1
+    on_value:
+      - lambda: id(box).set_depth((uint8_t) x);
+  # Cross-channel mixing changes saturated colors while keeping neutral grays.
+  - platform: template
+    name: "Color: mix G into R"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_color
+      sorting_weight: 80
+    icon: mdi:palette
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 40
+    step: 1
+    unit_of_measurement: "%"
+    on_value:
+      - lambda: id(box).set_color_mix(1, 0, x / 100.0f);
+  - platform: template
+    name: "Color: mix B into R"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_color
+      sorting_weight: 90
+    icon: mdi:palette
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 40
+    step: 1
+    unit_of_measurement: "%"
+    on_value:
+      - lambda: id(box).set_color_mix(2, 0, x / 100.0f);
+  - platform: template
+    name: "Color: mix R into G"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_color
+      sorting_weight: 100
+    icon: mdi:palette
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 40
+    step: 1
+    unit_of_measurement: "%"
+    on_value:
+      - lambda: id(box).set_color_mix(0, 1, x / 100.0f);
+  - platform: template
+    name: "Color: mix B into G"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_color
+      sorting_weight: 110
+    icon: mdi:palette
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 40
+    step: 1
+    unit_of_measurement: "%"
+    on_value:
+      - lambda: id(box).set_color_mix(2, 1, x / 100.0f);
+  - platform: template
+    name: "Color: mix R into B"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_color
+      sorting_weight: 120
+    icon: mdi:palette
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 40
+    step: 1
+    unit_of_measurement: "%"
+    on_value:
+      - lambda: id(box).set_color_mix(0, 2, x / 100.0f);
+  - platform: template
+    name: "Color: mix G into B"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_color
+      sorting_weight: 130
+    icon: mdi:palette
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 40
+    step: 1
+    unit_of_measurement: "%"
+    on_value:
+      - lambda: id(box).set_color_mix(1, 2, x / 100.0f);
+  # This is a multiplier for the shared gamma on the B channel.
+  - platform: template
+    name: "Color: gamma B"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_color
+      sorting_weight: 50
+    icon: mdi:chart-bell-curve-cumulative
+    optimistic: true
+    restore_value: true
+    initial_value: 1.0
+    min_value: 0.6
+    max_value: 2.5
+    step: 0.05
+    on_value:
+      - lambda: id(box).set_gamma_channel(2, x);
+  - platform: template
+    name: "HDMI: offset left"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_mounting
+      sorting_weight: 10
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 6
+    step: 1
+    on_value:
+      - lambda: id(box).set_side_offset(hdmi_syncbox::SIDE_LEFT, (uint8_t) x);
+  - platform: template
+    name: "HDMI: offset top"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_mounting
+      sorting_weight: 20
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 6
+    step: 1
+    on_value:
+      - lambda: id(box).set_side_offset(hdmi_syncbox::SIDE_TOP, (uint8_t) x);
+  - platform: template
+    name: "HDMI: offset right"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_mounting
+      sorting_weight: 30
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    min_value: 0
+    max_value: 6
+    step: 1
+    on_value:
+      - lambda: id(box).set_side_offset(hdmi_syncbox::SIDE_RIGHT, (uint8_t) x);
+
+switch:
+  - platform: template
+    name: "HDMI section log"
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 80
+    icon: mdi:text-box-search-outline
+    entity_category: diagnostic
+    disabled_by_default: true
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_on_action:
+      - lambda: id(box).set_log_sections(true);
+    turn_off_action:
+      - lambda: id(box).set_log_sections(false);
+  - platform: template
+    name: "HDMI: borders detection"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_picture
+      sorting_weight: 70
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    turn_on_action:
+      - lambda: id(box).set_letterbox_detection(true);
+    turn_off_action:
+      - lambda: id(box).set_letterbox_detection(false);
+
+# Physical button on P26.
+binary_sensor:
+  - platform: gpio
+    id: user_button
+    name: "Physical button"
+    web_server:
+      sorting_group_id: grp_sensors
+      sorting_weight: 10
+    pin:
+      number: P26
+      mode:
+        input: true
+        pullup: true
+      inverted: true
+    on_multi_click:
+      - timing:
+          - ON for at most 1s
+          - OFF for at least 0.2s
+        then:
+          - light.toggle: strip
+      - timing:
+          - ON for at least 10s
+        then:
+          - logger.log: "Button held for 10 seconds: factory reset"
+          - button.press: do_factory_reset
+
+button:
+  - platform: factory_reset
+    id: do_factory_reset
+    name: "Reset (incl. Wi-Fi)"
+    disabled_by_default: true
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 100
+    entity_category: diagnostic
+  - platform: restart
+    name: "Restart"
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 90
+    entity_category: diagnostic

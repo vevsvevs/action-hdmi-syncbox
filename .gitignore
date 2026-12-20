@@ -1,0 +1,16 @@
+# Local ESPHome data and credentials
+.esphome/
+.esphome.yaml
+secrets.yaml
+secrets.yml
+.env
+.venv/
+__pycache__/
+*.py[cod]
+
+# Device backups and firmware images
+*.bin
+*.uf2
+*.rbl
+*.ota
+*.log
