@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0 — 2027-01-01
+
+- Keep the 1.1.0 credentials, calibration and strip layout. Optionally set the new `udp_from` substitution to the sender's IPv4 address. The default `0.0.0.0` accepts all senders.
+- Listen for UDP only with Ambilight selected, the light requested on and Wi-Fi connected. Bound socket work per loop, reopen after errors and discard stale timing on disconnect without extending the stream timeout.
+- Rebuild only affected color curves, reuse identical curves and apply calibration to the last active UDP frame. Rebase scene detection after a calibration or HDMI crop change.
+- Reset fractional errors on source changes. Keep steady manual and standby light free of temporal dithering. Compute optional frame diagnostics only when logging.
+- Recover from isolated DMA faults, fall back to CPU output after three consecutive failures and keep rendering when timer interrupts stop.
+- Validate UART and SPI reservations and add configuration, calibration, timing and transport regression tests.
+
 ## 1.1.0 — 2027-01-01
 
 - **Upgrade** — add `syncbox_web_password` to `secrets.yaml`, keep the existing API key and sign in to the web interface as `admin`. Native OTA now requires encryption with that key. Factory reset requires holding the physical button for 10 seconds.

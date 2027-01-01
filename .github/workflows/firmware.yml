@@ -23,9 +23,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Test capture, input selection and rendering
-        run: |
-          g++ -std=c++17 -Wall -Wextra -Werror -O2 tests/test_firmware.cpp -o /tmp/test_firmware
-          /tmp/test_firmware
+        run: sh tests/run.sh
       - name: Compile for BK7238 with temporary credentials
         run: |
           key=$(openssl rand -base64 32)
@@ -33,4 +31,6 @@ jobs:
               -e "s/^syncbox_fallback_password:.*/syncbox_fallback_password: $(openssl rand -hex 16)/" \
               -e "s/^syncbox_web_password:.*/syncbox_web_password: $(openssl rand -hex 16)/" \
               secrets.yaml.example > secrets.yaml
-          docker run --rm -v "$PWD:/config" ghcr.io/esphome/esphome:${{ matrix.esphome }} compile hdmi_syncbox.yaml
+          image=ghcr.io/esphome/esphome:${{ matrix.esphome }}
+          docker run --rm -v "$PWD:/config" --entrypoint /bin/sh "$image" tests/test_config.sh
+          docker run --rm -v "$PWD:/config" "$image" compile hdmi_syncbox.yaml

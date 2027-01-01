@@ -17,6 +17,8 @@ class FrameCadence {
   }
 
   void observe_udp(uint32_t now, uint32_t packets) {
+    if (packets == 0)
+      return;
     if (!this->update_time_(now)) {
       this->udp_window_start_ = now;
       return;
@@ -55,7 +57,10 @@ class FrameCadence {
     this->next_ = (this->next_ + 1U) % this->intervals_.size();
     this->count_ = std::min(this->count_ + 1U, this->intervals_.size());
     auto sorted = this->intervals_;
-    std::sort(sorted.begin(), sorted.begin() + this->count_);
+    // At most five samples. Keep the sort small on the MCU.
+    for (size_t i = 1; i < this->count_; ++i)
+      for (size_t j = i; j && sorted[j - 1] > sorted[j]; --j)
+        std::swap(sorted[j - 1], sorted[j]);
     this->period_ = (sorted[(this->count_ - 1U) / 2U] + sorted[this->count_ / 2U]) / 2U;
   }
 
@@ -69,6 +74,8 @@ class FrameCadence {
 class SceneCutDetector {
  public:
   void reserve(size_t channels) { this->previous_.reserve(channels); }
+
+  void reset() { this->previous_.clear(); }
 
   bool observe(const std::vector<float> &rgb, bool source_changed, uint8_t sensitivity) {
     const size_t zones = rgb.size() / 3;
@@ -89,8 +96,11 @@ class SceneCutDetector {
         // contribute continuously, without a per-zone threshold.
         const float coverage = (total_change * total_change) / (zones * sum_squares);
         // Level 1 starts at 0.5. Each step scales the threshold by 2^(-0.6).
-        const float threshold = exp2f(-1.0f - 0.6f * (sensitivity - 1));
-        cut = strength * coverage >= threshold;
+        if (sensitivity != this->sensitivity_) {
+          this->sensitivity_ = sensitivity;
+          this->threshold_ = exp2f(-1.0f - 0.6f * (sensitivity - 1));
+        }
+        cut = strength * coverage >= this->threshold_;
       }
     }
     this->previous_ = rgb;
@@ -98,8 +108,25 @@ class SceneCutDetector {
   }
 
  private:
+  uint8_t sensitivity_{0};
+  float threshold_{0.0f};
   std::vector<float> previous_;
 };
+
+struct VideoTiming {
+  uint32_t smoothing_us, interpolation_us;
+};
+
+inline VideoTiming video_timing(float smoothing_ms, uint32_t period, bool first, bool cut, float boost) {
+  float smoothing_us = first ? 0.0f : smoothing_ms * 1000.0f;
+  if (cut) {
+    smoothing_us *= 1.0f - boost;
+    constexpr uint32_t FAST_CUT_PERIOD_US = 8000U;
+    if (period > FAST_CUT_PERIOD_US)
+      period -= static_cast<uint32_t>((period - FAST_CUT_PERIOD_US) * boost + 0.5f);
+  }
+  return {static_cast<uint32_t>(smoothing_us + 0.5f), period};
+}
 
 // RGB targets retain eight fractional bits until the dither step.
 class StripInterpolation {
@@ -135,6 +162,8 @@ class StripInterpolation {
       this->duration_ = 0;
       return SCALE;
     }
+    if (elapsed > UINT32_MAX / SCALE)
+      return static_cast<uint32_t>(uint64_t{elapsed} * SCALE / this->duration_);
     return elapsed * SCALE / this->duration_;
   }
 

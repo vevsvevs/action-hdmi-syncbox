@@ -5,6 +5,10 @@ substitutions:
   name: hdmi-syncbox
   friendly_name: HDMI Sync Box
 
+  # UDP RAW input
+  udp_port: "5568"
+  udp_from: "0.0.0.0"  # Any sender, or the IPv4 address of your video source.
+
   # Ambilight processing
   ambilight_smoothing_ms: "45"  # Initial value of the HA slider (0 disables smoothing).
   ambilight_gamma: "1.3"
@@ -25,7 +29,7 @@ esphome:
   min_version: 2026.11.0
   project:
     name: vevsvevs.action_hdmi_syncbox
-    version: "1.1.0"
+    version: "1.2.0"
   loop_interval: 2ms
 
 bk72xx:
@@ -33,6 +37,7 @@ bk72xx:
   framework:
     version: recommended
     loglevel: warn
+    uart_port: 1  # Keep LibreTiny diagnostics off the strip UART.
 
 external_components:
   - source:
@@ -101,7 +106,8 @@ web_server:
 hdmi_syncbox:
   id: box
   color_order: ${strip_color_order}
-  udp_port: 5568
+  udp_port: ${udp_port}
+  udp_from: ${udp_from}
   udp_timeout: 1s
   # Interpolation requires 120 Hz, dithering 300 Hz. Smoothing is always available.
   interpolation_switch:

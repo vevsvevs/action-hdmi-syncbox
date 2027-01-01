@@ -7,8 +7,10 @@
 #include <memory>
 #include <vector>
 
+#include "color_tuning.h"
 #include "frame_timing.h"
 #include "input_activity.h"
+#include "strip_timing.h"
 
 #include "esphome/core/color.h"
 #include "esphome/core/component.h"
@@ -83,28 +85,23 @@ class SyncBox : public Component {
   }
   void set_depth(uint8_t d) { this->depth_ = d == 0 ? 1 : d; }
   void set_smoothing_ms(float time_constant_ms) {
-    this->smoothing_ms_ = clamp(time_constant_ms, 0.0f, 500.0f);
+    if (std::isfinite(time_constant_ms))
+      this->smoothing_ms_ = clamp(time_constant_ms, 0.0f, 500.0f);
   }
   void set_cut_detection(uint8_t sensitivity) { this->cut_detection_ = std::min<uint8_t>(sensitivity, 10); }
-  void set_cut_boost(float fraction) { this->cut_boost_ = clamp(fraction, 0.0f, 1.0f); }
-  void set_saturation(float s) { this->saturation_ = clamp(s, 0.0f, 3.0f); }
-  void set_video_brightness(float b) { this->video_brightness_ = clamp(b, 0.0f, 1.0f); }
-  // Apply input levels, white balance and gamma before saturation and brightness.
-  void set_video_levels(uint8_t black, uint8_t white) {
-    this->level_black_ = black;
-    this->level_white_ = white > black ? white : (uint8_t) (black + 1);
-    this->lut_dirty_ = true;
+  void set_cut_boost(float fraction) {
+    if (std::isfinite(fraction))
+      this->cut_boost_ = clamp(fraction, 0.0f, 1.0f);
   }
+  void set_saturation(float s) { this->color_.set_saturation(s); }
+  void set_video_brightness(float b);
+  void set_video_levels(uint8_t black, uint8_t white) { this->color_.set_levels(black, white); }
   void set_white_balance(float r, float g, float b) {
-    this->wb_[0] = clamp(r, 0.0f, 2.0f);
-    this->wb_[1] = clamp(g, 0.0f, 2.0f);
-    this->wb_[2] = clamp(b, 0.0f, 2.0f);
-    this->lut_dirty_ = true;
+    this->color_.set_balance(0, r);
+    this->color_.set_balance(1, g);
+    this->color_.set_balance(2, b);
   }
-  void set_video_gamma(float g) {
-    this->video_gamma_ = clamp(g, 0.3f, 4.0f);
-    this->lut_dirty_ = true;
-  }
+  void set_video_gamma(float g) { this->color_.set_gamma(g); }
   // Reset the crop when border detection is disabled.
   void set_letterbox_detection(bool b) {
     this->letterbox_ = b;
@@ -115,53 +112,31 @@ class SyncBox : public Component {
     }
   }
   void set_inner_mix(float s) {
+    if (!std::isfinite(s))
+      return;
     this->inner_mix_ = clamp(s, 0.0f, 0.5f);
     if (this->inner_mix_ <= 0.0f)
       std::fill(this->mix_v_.begin(), this->mix_v_.end(), 0.0f);
   }
   void set_inner_dim(float s) {
+    if (!std::isfinite(s))
+      return;
     this->inner_dim_ = clamp(s, 0.0f, 1.0f);
     if (this->inner_dim_ == 0.0f)
       std::fill(this->mix_d_.begin(), this->mix_d_.end(), 0.0f);
   }
-  // Normalize each output row to keep neutral grays unchanged.
-  void set_color_mix(uint8_t out, uint8_t in, float v) {
-    if (out > 2 || in > 2 || out == in || v != v)
-      return;
-    this->cmix_[out][in] = clamp(v, 0.0f, 0.5f);
-    this->cmix_on_ = false;
-    for (uint8_t o = 0; o < 3; o++) {
-      float sum = 0.0f;
-      for (uint8_t i = 0; i < 3; i++)
-        if (i != o) {
-          sum += this->cmix_[o][i];
-          if (this->cmix_[o][i] > 0.0f)
-            this->cmix_on_ = true;
-        }
-      this->cmix_[o][o] = sum < 1.0f ? 1.0f - sum : 0.0f;
-    }
-  }
-  // Per-channel gamma multiplies the common exponent.
-  void set_gamma_channel(uint8_t c, float m) {
-    if (c < 3 && m == m) {
-      this->gamma_ch_[c] = clamp(m, 0.3f, 3.0f);
-      this->lut_dirty_ = true;
-    }
-  }
+  // Keep the existing YAML lambda API (output first).
+  void set_color_mix(uint8_t out, uint8_t in, float v) { this->color_.set_mix(in, out, v); }
+  void set_gamma_channel(uint8_t c, float m) { this->color_.set_gamma_channel(c, m); }
   void set_log_sections(bool b) { this->log_sections_ = b; }
-  void set_wb_channel(uint8_t c, float v) {
-    if (c < 3 && v == v) {
-      this->wb_[c] = clamp(v, 0.0f, 2.0f);
-      this->lut_dirty_ = true;
-    }
-  }
+  void set_wb_channel(uint8_t c, float v) { this->color_.set_balance(c, v); }
   void set_video_black(float v) {
-    if (v == v)
-      this->set_video_levels((uint8_t) clamp(v, 0.0f, 200.0f), this->level_white_);
+    if (std::isfinite(v))
+      this->set_video_levels(static_cast<uint8_t>(clamp(v, 0.0f, 200.0f)), this->color_.white());
   }
   void set_video_white(float v) {
-    if (v == v)
-      this->set_video_levels(this->level_black_, (uint8_t) clamp(v, 1.0f, 255.0f));
+    if (std::isfinite(v))
+      this->set_video_levels(this->color_.black(), static_cast<uint8_t>(clamp(v, 1.0f, 255.0f)));
   }
   void set_signal_timeout(uint32_t ms) { this->signal_timeout_ms_ = ms; }
   void set_log_frames(bool b) { this->log_frames_ = b; }
@@ -195,9 +170,9 @@ class SyncBox : public Component {
   void queue_strip_levels(std::vector<uint16_t> &levels, uint32_t interpolation_us, uint32_t smoothing_us, bool dither,
                           bool force);
   bool copy_worker_output(std::vector<float> &levels) const;
-  uint32_t interpolation_period() const;
-  uint32_t output_smoothing_us() const;
+  VideoTiming output_timing() const;
   void set_udp_port(uint16_t port) { this->raw_port_ = port; }
+  void set_udp_from(uint32_t sender) { this->raw_sender_ = sender; }
   void set_udp_timeout(uint32_t ms) { this->raw_timeout_ms_ = ms; }
   void set_source_transition(uint32_t ms) { this->source_transition_us_ = ms * 1000; }
   bool uses_video_brightness() const { return this->source_ != AmbilightSource::MANUAL; }
@@ -219,13 +194,13 @@ class SyncBox : public Component {
   void build_sequence_();
   void process_frame_();
   Color section_color_(size_t index) const;
+  void close_raw_socket_();
   void open_raw_socket_(uint32_t now);
   bool poll_raw_(uint32_t now);
   bool update_source_(uint32_t now);
   void prepare_udp_frame_();
   void publish_video_target_(bool source_changed);
   uint32_t input_frame_period_() const;
-  void apply_color_tuning_(float &r, float &g, float &b) const;
   void render_output_(bool clock_changed);
   bool update_strip_clock_();
   void start_strip_timer_(uint32_t period_us);
@@ -244,7 +219,6 @@ class SyncBox : public Component {
   void log_sections_line_();
   void log_stats_();
   void update_average_(const uint8_t *rgb, size_t num_leds, bool light_on);
-  void rebuild_lut_();
 
   GPIOPin *enable_pin_{nullptr};
   bool enabled_{false};
@@ -256,6 +230,8 @@ class SyncBox : public Component {
   uint32_t refresh_interval_ms_{1000};  // Zero disables periodic refresh.
   volatile bool uart_ready_{false};
   volatile bool strip_dma_ready_{false};
+  StripDmaHealth strip_dma_health_;
+  bool strip_dma_fallback_{false};
   bool strip_worker_enabled_{false};
   bool strip_frame_pending_{false};
   bool strip_frame_force_{false};
@@ -292,32 +268,15 @@ class SyncBox : public Component {
   bool interpolation_{true};
   bool scene_cut_frame_{false};
   bool first_video_frame_{false};
-  float saturation_{1.3f};
+  ColorTuning color_;
   float video_brightness_{1.0f};
-  uint8_t level_black_{0};
-  uint8_t level_white_{255};
-  float wb_[3]{1.0f, 1.0f, 1.0f};
-  float video_gamma_{1.0f};
-  uint8_t lut_[3][256];
-  float lutf_[3][256];  // Fractional lookup for low light levels.
-  bool lut_dirty_{true};
   bool letterbox_{true};
   uint32_t signal_timeout_ms_{1000};
   bool log_frames_{false};
   bool log_sections_{false};
-  uint32_t log_us_{0};  // Last diagnostic log duration in microseconds.
   uint32_t last_log_frames_{0};
   float inner_mix_{0.0f};
   float inner_dim_{0.0f};
-  float cmix_[3][3]{{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}};  // [output][input]
-  bool cmix_on_{false};
-  float gamma_ch_[3]{1.0f, 1.0f, 1.0f};
-  void apply_cmix_(float &r, float &g, float &b) const {
-    const float i0 = r, i1 = g, i2 = b;
-    r = clamp(this->cmix_[0][0] * i0 + this->cmix_[0][1] * i1 + this->cmix_[0][2] * i2, 0.0f, 255.0f);
-    g = clamp(this->cmix_[1][0] * i0 + this->cmix_[1][1] * i1 + this->cmix_[1][2] * i2, 0.0f, 255.0f);
-    b = clamp(this->cmix_[2][0] * i0 + this->cmix_[2][1] * i1 + this->cmix_[2][2] * i2, 0.0f, 255.0f);
-  }
   std::vector<float> mix_v_;  // Inner fill rises gradually and falls immediately.
   std::vector<float> mix_d_;  // Dimming reference rises immediately and falls gradually.
   uint8_t *rx_buf_{nullptr};
@@ -341,32 +300,30 @@ class SyncBox : public Component {
   Crop crop_{0, 0, 15, 15};
   Crop pending_crop_{0, 0, 15, 15};
   uint8_t pending_count_{0};
-  FrameCadence hdmi_cadence_, udp_cadence_;
+  FrameCadence hdmi_cadence_;
   SceneCutDetector scene_cut_;
   std::vector<float> video_levels_;
 
   SyncBoxMode mode_{MODE_LIGHT};
   AmbilightSource source_{AmbilightSource::MANUAL};
   UdpActivity raw_activity_;
-  std::unique_ptr<socket::Socket> raw_socket_;
+  std::unique_ptr<socket::UDPSocket> raw_socket_;
   std::vector<uint8_t> raw_packet_, raw_rgb_;
   uint16_t raw_port_{5568};
+  uint32_t raw_sender_{0};  // IPv4 in host byte order. Zero accepts any sender.
   uint32_t raw_timeout_ms_{1000};
   uint32_t raw_retry_ms_{0};
   uint32_t source_transition_us_{250000};
-  uint32_t next_output_us_{0};
+  StripSchedule strip_schedule_;
   uint32_t strip_output_period_us_{0};
-  uint32_t strip_timer_tick_seen_{0};
+  bool strip_timer_initialized_{false};
   bool strip_timer_running_{false};
-  bool raw_open_attempted_{false}, output_active_{false};
+  bool raw_open_attempted_{false}, raw_drain_pending_{false};
+  bool output_active_{false};
   bool signal_{false};
   HdmiActivity hdmi_activity_;
   uint32_t last_stats_ms_{0};
-  uint32_t stats_frames_in_{0};
   uint32_t stats_frames_out_{0};
-  uint32_t strip_stats_ms_{0};
-  float video_fps_{0};
-  float led_fps_{0};
   SyncBoxLight *light_{nullptr};
 #ifdef USE_SENSOR
   uint32_t last_input_fps_ms_{0};

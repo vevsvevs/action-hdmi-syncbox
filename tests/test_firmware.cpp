@@ -14,17 +14,60 @@ static void test_activity() {
   static_assert(select_ambilight_source(true, true, true) == Source::UDP);
   static_assert(select_ambilight_source(true, true, false) == Source::HDMI);
 
+  constexpr uint32_t sender = 0xc0000207;
+  static_assert(accept_packet(84, 84, sender, 0));
+  static_assert(accept_packet(126, 126, sender, sender));
+  static_assert(!accept_packet(84, 84, sender + 1, sender));
+  static_assert(!accept_packet(83, 84, sender, 0));
+  static_assert(!accept_packet(85, 84, sender, 0));
+
   UdpActivity udp;
-  udp.packet(UINT32_MAX - 100);
-  assert(!udp.expire(299, 1000));
-  udp.packet(299);
+  udp.received(UINT32_MAX - 100, 0, 1);
+  udp.update(299, 1000, true, true);
+  udp.received(299, 400000, 1);
   assert(udp.active());
-  assert(!udp.expire(1298, 1000));
-  assert(udp.expire(1299, 1000) && !udp.active());
-  udp.packet(1400);
-  assert(udp.expire(1801, 1000));
-  udp.packet(1801);
-  assert(!udp.active() && udp.expire(1901, 100));
+  udp.update(1298, 1000, true, true);
+  assert(udp.active());
+  udp.update(1299, 1000, true, true);
+  assert(!udp.active() && udp.period() == 0);
+  udp.received(1400, 1400000, 1);
+  udp.update(1801, 1000, true, true);
+  udp.received(1801, 1801000, 1);
+  assert(!udp.active());
+  udp.update(1901, 100, true, true);
+  udp.received(1901, 1901000, 1);
+  assert(!udp.active());
+
+  // A candidate cannot qualify a stream across a Wi-Fi interruption.
+  udp.reset();
+  udp.received(0, 0, 1);
+  udp.update(100, 1000, true, false);
+  udp.update(200, 1000, true, true);
+  udp.received(200, 200000, 1);
+  assert(!udp.active());
+  udp.received(201, 201000, 0);
+  assert(!udp.active());
+  udp.received(210, 210000, 2);
+  assert(udp.active());
+  udp.update(211, 1000, false, true);
+  assert(!udp.active());
+
+  // Confirmed streams keep their original deadline but forget old samples.
+  for (uint32_t t = 0; t <= 200; t += 20)
+    udp.received(t, t * 1000, 1);
+  assert(udp.active() && udp.period() == 20000);
+  udp.update(250, 1000, true, false);
+  assert(udp.active() && udp.period() == 0);
+  auto expired = udp;
+  expired.update(1199, 1000, true, true);
+  assert(expired.active());
+  expired.update(1200, 1000, true, true);
+  assert(!expired.active());
+  udp.update(700, 1000, true, true);
+  udp.received(700, 700000, 1);
+  assert(udp.active() && udp.period() == 0);
+  udp.received(900, 900000, 5);
+  assert(udp.period() == 40000);
 
   HdmiActivity hdmi;
   assert(!hdmi.update(UINT32_MAX - 15, true, 100));
@@ -90,6 +133,13 @@ static void test_capture() {
 }
 
 static void test_timing() {
+  FrameCadence idle;
+  idle.observe_udp(0, 1);
+  idle.observe_udp(200000, 0);
+  assert(idle.period() == 0);
+  idle.observe_udp(200000, 10);
+  assert(idle.period() == 20000);
+
   FrameCadence frames;
   frames.observe_udp(UINT32_MAX - 99999, 1);
   frames.observe_udp(0, 5);
@@ -106,6 +156,17 @@ static void test_timing() {
   std::fill(zones.begin(), zones.end(), 255);
   assert(cut.observe(zones, false, 5));
   assert(!cut.observe(zones, false, 5));
+
+  cut.reset();
+  std::fill(zones.begin(), zones.end(), 0);
+  assert(!cut.observe(zones, false, 5));
+
+  auto timing = video_timing(45, 20000, false, true, 0.8f);
+  assert(timing.smoothing_us == 9000 && timing.interpolation_us == 10400);
+  timing = video_timing(45, 5000, false, true, 1.0f);
+  assert(timing.smoothing_us == 0 && timing.interpolation_us == 5000);
+  timing = video_timing(45, 20000, true, false, 0.8f);
+  assert(timing.smoothing_us == 0 && timing.interpolation_us == 20000);
 
   StripTransition t;
   std::vector<uint16_t> target{0};
@@ -124,12 +185,24 @@ static void test_timing() {
   t.advance(start + 1000000);
   assert(t.level(0) == 0);
 
-  for (unsigned q = 0; q <= 255 * 4; ++q) {
-    int8_t error = 0;
-    unsigned sum = 0;
-    for (int i = 0; i < 4; ++i)
-      sum += strip_output_level(q * 64, true, error);
-    assert(sum == q && error == 0);
+  // A long ramp needs a wide intermediate even if the microsecond clock wraps.
+  target = {255 * 256};
+  t.retarget(target, start + 1000000, 3000000, 0);
+  t.advance(start + 2500000);
+  assert(t.level(0) == 255 * 128);
+}
+
+static void test_dither() {
+  for (unsigned level = 0; level <= 255 * 256; ++level) {
+    for (int seed = -2; seed <= 1; ++seed) {
+      int8_t error = seed;
+      unsigned sum = 0;
+      for (int i = 0; i < 4; ++i)
+        sum += strip_output_level(level, true, error);
+      assert(sum == (level + 32U) / 64U && error == seed);
+      assert(strip_output_level(level, false, error) == (level + 128U) / 256U);
+      assert(error == 0);
+    }
   }
 }
 
@@ -137,4 +210,5 @@ int main() {
   test_activity();
   test_capture();
   test_timing();
+  test_dither();
 }

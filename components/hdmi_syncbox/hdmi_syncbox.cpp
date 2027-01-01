@@ -8,10 +8,14 @@
 
 #include <Arduino.h>
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <new>
 
+#ifdef USE_WIFI
+#include "esphome/components/wifi/wifi_component.h"
+#endif
 #include "esphome/core/application.h"
 #include "esphome/core/log.h"
 
@@ -111,13 +115,17 @@ static bool wait_strip_uart(uint32_t flag) {
 // Timer 1 is available on this build with BLE disabled.
 static constexpr uint32_t STRIP_TIMER_CHANNEL = BKTIMER1;
 static volatile uint32_t strip_timer_ticks = 0;
+#if CFG_GENERAL_DMA
+// Only the active DMA worker needs ticks. CPU fallback runs in the main loop.
+static TaskHandle_t volatile strip_timer_worker = nullptr;
+#endif
 
 static void strip_timer_tick(UINT8) {
   strip_timer_ticks = strip_timer_ticks + 1U;
   BaseType_t higher_priority_task_woken = pdFALSE;
 #if CFG_GENERAL_DMA
-  if (strip_worker_task != nullptr)
-    vTaskNotifyGiveFromISR(strip_worker_task, &higher_priority_task_woken);
+  if (strip_timer_worker != nullptr)
+    vTaskNotifyGiveFromISR(strip_timer_worker, &higher_priority_task_woken);
 #endif
   App.wake_loop_isrsafe(&higher_priority_task_woken);
   if (higher_priority_task_woken != pdFALSE)
@@ -147,7 +155,8 @@ void SyncBox::setup() {
   this->setup_strip_dma_();
   this->uart_ready_ = true;
   this->last_tx_end_us_ = strip_wire_micros();
-  this->strip_stats_ms_ = millis();
+  if (this->log_frames_)
+    this->last_stats_ms_ = millis();
 
   this->build_sequence_();
   const size_t channels = this->seq_.size() * 3;
@@ -211,7 +220,7 @@ void SyncBox::dump_config() {
                 this->start_corner_, this->clockwise_ ? "clockwise" : "counter-clockwise",
                 this->order_[0], this->order_[1], this->order_[2], (unsigned) this->reset_us_,
                 YESNO(this->video_enabled_), this->spi_mode_, this->frame_size_, this->stock_w_, this->stock_h_,
-                this->depth_, this->saturation_, this->video_brightness_, YESNO(this->letterbox_));
+                this->depth_, this->color_.saturation(), this->video_brightness_, YESNO(this->letterbox_));
   ESP_LOGI(TAG, "Strip: %u zones, automatic render clock %u Hz, dithering available: %s, interpolation available: %s",
            this->total_segments(), this->render_rate_hz_, YESNO(this->dithering_available_),
            YESNO(this->interpolation_available_));
@@ -222,8 +231,8 @@ void SyncBox::dump_config() {
                 "  Strip refresh every %u ms\n"
                 "  Picture calibration: levels %u..%u, white balance R/G/B %.2f/%.2f/%.2f, gamma %.2f\n"
                 "  Inner fill: %.0f %%",
-                (unsigned) this->refresh_interval_ms_, this->level_black_, this->level_white_, this->wb_[0],
-                this->wb_[1], this->wb_[2], this->video_gamma_, this->inner_mix_ * 100.0f);
+                (unsigned) this->refresh_interval_ms_, this->color_.black(), this->color_.white(), this->color_.balance(0),
+                this->color_.balance(1), this->color_.balance(2), this->color_.gamma(), this->inner_mix_ * 100.0f);
   ESP_LOGCONFIG(TAG, "  Dim on dark centre: %.0f %%", this->inner_dim_ * 100.0f);
 #ifdef HDMI_SYNCBOX_VIDEO
   ESP_LOGCONFIG(TAG, "  SPI thread: %s", this->spi_started_ ? "running" : "NOT running");
@@ -241,7 +250,7 @@ void SyncBox::set_mode(SyncBoxMode mode) {
     return;
   this->mode_ = mode;
   this->raw_activity_.reset();
-  this->udp_cadence_ = {};
+  this->close_raw_socket_();
 }
 
 bool SyncBox::uses_animation() const {
@@ -269,6 +278,11 @@ const char *SyncBox::get_source() const {
   return "Light (Ambilight standby)";
 }
 
+void SyncBox::close_raw_socket_() {
+  this->raw_socket_.reset();
+  this->raw_open_attempted_ = this->raw_drain_pending_ = false;
+}
+
 void SyncBox::open_raw_socket_(uint32_t now) {
   if (this->raw_open_attempted_ && now - this->raw_retry_ms_ < 5000)
     return;
@@ -277,7 +291,7 @@ void SyncBox::open_raw_socket_(uint32_t now) {
   struct sockaddr_storage address {};
   auto *addr = reinterpret_cast<struct sockaddr *>(&address);
   const auto len = socket::set_sockaddr(addr, sizeof(address), "0.0.0.0", this->raw_port_);
-  auto sock = socket::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  auto sock = socket::socket_udp_loop_monitored(AF_INET, IPPROTO_UDP);
   if (!sock || len == 0 || sock->setblocking(false) < 0 || sock->bind(addr, len) < 0) {
     ESP_LOGW(TAG, "Cannot listen for raw RGB UDP on port %u; will retry", this->raw_port_);
     return;
@@ -286,33 +300,54 @@ void SyncBox::open_raw_socket_(uint32_t now) {
 }
 
 bool SyncBox::poll_raw_(uint32_t now) {
+  const bool armed = this->mode_ == MODE_VIDEO && this->light_ != nullptr && this->light_->is_requested_on();
+#ifdef USE_WIFI
+  const bool connected = armed && wifi::global_wifi_component->is_connected();
+#else
+  constexpr bool connected = false;
+#endif
+  this->raw_activity_.update(now, this->raw_timeout_ms_, armed, connected);
+  if (!connected) {
+    if (this->raw_socket_ || this->raw_open_attempted_)
+      this->close_raw_socket_();
+    return false;
+  }
   if (!this->raw_socket_)
     this->open_raw_socket_(now);
-  const bool accept = this->mode_ == MODE_VIDEO && this->light_ != nullptr && this->light_->is_requested_on();
-  if (accept) {
-    if (this->raw_activity_.expire(now, this->raw_timeout_ms_))
-      this->udp_cadence_ = {};
-  } else if (this->raw_activity_.has_packet()) {
-    this->raw_activity_.reset();
-    this->udp_cadence_ = {};
-  }
-  uint32_t received = 0;
+  if (!this->raw_socket_ || (!this->raw_drain_pending_ && !this->raw_socket_->ready()))
+    return false;
 
-  // An extra byte detects oversize datagrams even when recv truncates them.
-  // Limit each pass so UDP cannot monopolize the strip's main loop.
-  for (unsigned attempt = 0; this->raw_socket_ && attempt < 12; ++attempt) {
-    const auto size = this->raw_socket_->read(this->raw_packet_.data(), this->raw_packet_.size());
-    if (size < 0)
+  // If the budget runs out, resume without waiting for another readiness
+  // notification. One extra byte detects truncated oversized datagrams.
+  this->raw_drain_pending_ = true;
+  uint32_t received = 0;
+  for (unsigned attempt = 0; attempt < 12; ++attempt) {
+    sockaddr_in peer{};
+    socklen_t len = sizeof(peer);
+    const auto size = this->raw_socket_->recvfrom(this->raw_packet_.data(), this->raw_packet_.size(),
+                                                 reinterpret_cast<sockaddr *>(&peer), &len);
+    if (size < 0) {
+      const int error = errno;
+      if (error == EINTR)
+        continue;
+      this->raw_drain_pending_ = false;
+      if (error != EAGAIN && error != EWOULDBLOCK) {
+        ESP_LOGW(TAG, "UDP read failed (%d), will retry", error);
+        this->raw_socket_.reset();
+        this->raw_retry_ms_ = now;
+      }
       break;
-    if (!accept || static_cast<size_t>(size) != this->video_levels_.size())
+    }
+    if (!accept_packet(size, this->video_levels_.size(), ntohl(peer.sin_addr.s_addr), this->raw_sender_))
       continue;
 
     this->raw_packet_.swap(this->raw_rgb_);
-    this->raw_activity_.packet(now);
     ++received;
   }
   if (received != 0)
-    this->udp_cadence_.observe_udp(strip_wire_micros(), received);
+    this->raw_activity_.received(now, strip_wire_micros(), received);
+  if (!this->raw_socket_)
+    this->raw_activity_.update(now, this->raw_timeout_ms_, armed, false);
   return received != 0 && this->raw_activity_.active();
 }
 
@@ -328,6 +363,12 @@ bool SyncBox::update_source_(uint32_t now) {
     return false;
 
   this->source_ = next;
+  // Do not carry interpolation or fractional output errors across sources.
+  {
+    const InterruptLock lock;
+    this->strip_worker_generation_++;
+    this->strip_frame_pending_ = this->strip_frame_force_ = false;
+  }
   this->output_active_ = false;
   if (this->light_ != nullptr && this->light_->is_on())
     this->light_->begin_source_transition(this->uses_animation() ? 0 : this->source_transition_us_);
@@ -342,19 +383,30 @@ void SyncBox::start_strip_timer_(uint32_t period_us) {
       (1U << STRIP_TIMER_CHANNEL) | (TIMERCTLA_CLKDIV_MASK << TIMERCTLA_CLKDIV_POSI);
   if ((REG_READ(TIMER0_2_CTL) & busy_or_prescaled) != 0)
     return;
-  timer_param_t config{};
-  config.channel = STRIP_TIMER_CHANNEL;
-  config.div = 1;
-  config.period = period_us;
-  config.t_Int_Handler = strip_timer_tick;
-  this->strip_timer_running_ = bk_timer_ctrl(CMD_TIMER_INIT_PARAM_US, &config) == BK_TIMER_SUCCESS;
-  if (this->strip_timer_running_) {
-#if CFG_GENERAL_DMA
-    this->strip_worker_enabled_ = strip_worker_task != nullptr && this->strip_dma_ready_;
-#endif
-    uint32_t channel = STRIP_TIMER_CHANNEL;
-    bk_timer_ctrl(CMD_TIMER_UNIT_ENABLE, &channel);
+  if (!this->strip_timer_initialized_) {
+    timer_param_t config{};
+    config.channel = STRIP_TIMER_CHANNEL;
+    config.div = 1;
+    config.period = period_us;
+    config.t_Int_Handler = strip_timer_tick;
+    if (bk_timer_ctrl(CMD_TIMER_INIT_PARAM_US, &config) != BK_TIMER_SUCCESS)
+      return;
+    this->strip_timer_initialized_ = true;
+  } else {
+    // Reinitializing can acknowledge pending interrupts on the shared RTOS clock.
+    REG_WRITE(REG_TIMERCTLA_PERIOD_ADDR(STRIP_TIMER_CHANNEL), period_us * 26U);
   }
+  uint32_t channel = STRIP_TIMER_CHANNEL;
+  if (bk_timer_ctrl(CMD_TIMER_UNIT_ENABLE, &channel) != BK_TIMER_SUCCESS) {
+    // The SDK initializer can already have started the channel.
+    bk_timer_ctrl(CMD_TIMER_UNIT_DISABLE, &channel);
+    return;
+  }
+  this->strip_timer_running_ = true;
+#if CFG_GENERAL_DMA
+  this->strip_worker_enabled_ = strip_worker_task != nullptr && this->strip_dma_ready_;
+  strip_timer_worker = this->strip_worker_enabled_ ? strip_worker_task : nullptr;
+#endif
 #else
   (void) period_us;
 #endif
@@ -377,7 +429,8 @@ bool SyncBox::update_strip_clock_() {
   const bool smooth = this->source_ != AmbilightSource::MANUAL &&
                       this->smoothing_ms_ > 0.0f;
   const bool active = this->light_ != nullptr && this->light_->is_on() &&
-                      (this->uses_output_dithering() || smooth || this->interpolation_period() != 0);
+                      (this->uses_output_dithering() || smooth ||
+                       (this->interpolation_ && this->input_frame_period_() != 0));
   const uint32_t period = active ? (1000000U + this->render_rate_hz_ / 2) / this->render_rate_hz_ : 0;
   if (period == this->strip_output_period_us_ && (!this->strip_worker_enabled_ || this->strip_dma_ready_))
     return false;
@@ -385,29 +438,26 @@ bool SyncBox::update_strip_clock_() {
   this->stop_strip_timer_();
   this->strip_output_period_us_ = period;
   if (period != 0) {
-    this->next_output_us_ = micros();
     this->start_strip_timer_(period);
+    this->strip_output_due_(micros(), true);
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && CFG_GENERAL_DMA
+    // Arm the worker timeout even if the very first timer interrupt is lost.
+    if (this->strip_worker_enabled_)
+      xTaskNotifyGive(strip_worker_task);
+#endif
   }
   return true;
 }
 
 bool SyncBox::strip_output_due_(uint32_t now, bool first) {
-  if (this->strip_output_period_us_ == 0)
-    return true;
+  uint32_t tick = 0, grace = 0;
 #if defined(USE_LIBRETINY_VARIANT_BK7238) && !CFG_SUPPORT_BLE
   if (this->strip_timer_running_) {
-    const uint32_t tick = strip_timer_ticks;
-    const bool due = first || tick != this->strip_timer_tick_seen_;
-    // A delayed loop uses the newest tick once, without replaying missed writes.
-    this->strip_timer_tick_seen_ = tick;
-    return due;
+    tick = strip_timer_ticks;
+    grace = portTICK_PERIOD_MS * 1000U;
   }
 #endif
-  if (static_cast<int32_t>(now - this->next_output_us_) < 0)
-    return false;
-  const uint32_t period_us = this->strip_output_period_us_;
-  this->next_output_us_ += ((now - this->next_output_us_) / period_us + 1) * period_us;
-  return true;
+  return this->strip_schedule_.due(now, this->strip_output_period_us_, first, tick, grace);
 }
 
 void SyncBox::render_output_(bool clock_changed) {
@@ -432,7 +482,7 @@ void SyncBox::render_output_(bool clock_changed) {
 uint32_t SyncBox::input_frame_period_() const {
   if (this->source_ == AmbilightSource::HDMI)
     return this->hdmi_cadence_.period();
-  return this->source_ == AmbilightSource::UDP ? this->udp_cadence_.period() : 0U;
+  return this->source_ == AmbilightSource::UDP ? this->raw_activity_.period() : 0U;
 }
 
 void SyncBox::set_dithering(bool enabled) {
@@ -454,45 +504,37 @@ void SyncBox::set_interpolation(bool enabled) {
     this->light_->refresh();
 }
 
-uint32_t SyncBox::interpolation_period() const {
+VideoTiming SyncBox::output_timing() const {
+  if (!this->uses_video_brightness())
+    return {};
   const uint32_t period = this->interpolation_ ? this->input_frame_period_() : 0U;
-  constexpr uint32_t FAST_CUT_PERIOD_US = 8000U;
-  if (this->scene_cut_frame_ && period > FAST_CUT_PERIOD_US)
-    return period - static_cast<uint32_t>((period - FAST_CUT_PERIOD_US) * this->cut_boost_ + 0.5f);
-  return period;
+  return video_timing(this->smoothing_ms_, period, this->first_video_frame_, this->scene_cut_frame_, this->cut_boost_);
 }
 
-uint32_t SyncBox::output_smoothing_us() const {
-  if (this->source_ == AmbilightSource::MANUAL || this->first_video_frame_)
-    return 0;
-  float smoothing_us = this->smoothing_ms_ * 1000.0f;
-  if (this->scene_cut_frame_)
-    smoothing_us *= 1.0f - this->cut_boost_;
-  return static_cast<uint32_t>(smoothing_us + 0.5f);
-}
-
-void SyncBox::apply_color_tuning_(float &r, float &g, float &b) const {
-  if (this->cmix_on_)
-    this->apply_cmix_(r, g, b);
-  const float gray = (r + g + b) / 3.0f;
-  r = clamp(gray + (r - gray) * this->saturation_, 0.0f, 255.0f);
-  g = clamp(gray + (g - gray) * this->saturation_, 0.0f, 255.0f);
-  b = clamp(gray + (b - gray) * this->saturation_, 0.0f, 255.0f);
+void SyncBox::set_video_brightness(float b) {
+  if (!std::isfinite(b))
+    return;
+  b = clamp(b, 0.0f, 1.0f);
+  if (b == this->video_brightness_)
+    return;
+  this->video_brightness_ = b;
+  if (this->light_ != nullptr && this->uses_video_brightness())
+    this->light_->refresh();
 }
 
 void SyncBox::prepare_udp_frame_() {
-  if (this->lut_dirty_)
-    this->rebuild_lut_();
+  if (this->color_.prepare())
+    this->scene_cut_.reset();
   // UDP zones already follow the strip. Resolve channel positions once per frame
   // so calibration still addresses logical R, G and B.
   uint8_t pos[3]{};
   for (uint8_t i = 0; i < 3; ++i)
     pos[this->order_[i]] = i;
   for (size_t i = 0; i < this->video_levels_.size(); i += 3) {
-    float r = this->lutf_[0][this->raw_rgb_[i + pos[0]]];
-    float g = this->lutf_[1][this->raw_rgb_[i + pos[1]]];
-    float b = this->lutf_[2][this->raw_rgb_[i + pos[2]]];
-    this->apply_color_tuning_(r, g, b);
+    float r = this->color_.level(0, this->raw_rgb_[i + pos[0]]);
+    float g = this->color_.level(1, this->raw_rgb_[i + pos[1]]);
+    float b = this->color_.level(2, this->raw_rgb_[i + pos[2]]);
+    this->color_.tune(r, g, b);
     this->video_levels_[i] = r;
     this->video_levels_[i + 1] = g;
     this->video_levels_[i + 2] = b;
@@ -506,7 +548,7 @@ void SyncBox::publish_video_target_(bool source_changed) {
   this->first_video_frame_ = source_changed;
   this->scene_cut_frame_ = this->scene_cut_.observe(levels, source_changed, this->cut_detection_);
   this->light_->push_video_f(levels, source_changed);
-  if (this->scene_cut_frame_)
+  if (this->scene_cut_frame_ && this->log_frames_)
     ESP_LOGD(TAG, "Ambilight cut detected (%s)", this->get_source());
 }
 
@@ -529,6 +571,10 @@ void SyncBox::setup_strip_dma_() {
     return;
   }
   strip_dma_done = xSemaphoreCreateBinaryStatic(&strip_dma_done_storage);
+  if (strip_dma_done == nullptr) {
+    ESP_LOGW(TAG, "Cannot allocate strip DMA semaphore, using CPU transmission");
+    return;
+  }
   GDMACFG_TPYES_ST config{};
   config.channel = STRIP_DMA_CHANNEL;
   // The encoded frame is word-aligned, with four UART symbols per source word.
@@ -554,7 +600,8 @@ void SyncBox::setup_strip_dma_() {
   this->strip_report_colors_.reserve(strip_channels);
   strip_wire_mutex = xSemaphoreCreateMutexStatic(&strip_wire_mutex_storage);
   const UBaseType_t priority = std::min<UBaseType_t>(uxTaskPriorityGet(nullptr) + 1U, configMAX_PRIORITIES - 1);
-  if (xTaskCreate([](void *box) { static_cast<SyncBox *>(box)->strip_worker_loop_(); }, "hdmi_sync_tx", 768, this,
+  if (strip_wire_mutex == nullptr ||
+      xTaskCreate([](void *box) { static_cast<SyncBox *>(box)->strip_worker_loop_(); }, "hdmi_sync_tx", 768, this,
                   priority, &strip_worker_task) != pdPASS)
     ESP_LOGW(TAG, "Could not start strip output task; using main-loop transmission");
 #endif
@@ -568,8 +615,9 @@ bool SyncBox::write_strip_dma_(const uint8_t *frame, size_t bytes) {
 
   GDMA_CFG_ST channel{};
   channel.channel = STRIP_DMA_CHANNEL;
-  xSemaphoreTake(strip_dma_done, 0);
+  // Clear a late interrupt before draining any token left by its handler.
   gdma_ctrl(CMD_GDMA_CLR_FIN_INT_STATUS, &channel);
+  xSemaphoreTake(strip_dma_done, 0);
   channel.param = reinterpret_cast<uintptr_t>(frame);
   gdma_ctrl(CMD_GDMA_SET_SRC_START_ADDR, &channel);
   channel.param = bytes;
@@ -580,16 +628,23 @@ bool SyncBox::write_strip_dma_(const uint8_t *frame, size_t bytes) {
   // Keep the frame buffer and power state valid until DMA has fed the UART.
   // The main task sleeps here; interrupts and the other tasks can keep running.
   const uint32_t wire_ms = (bytes * 8000U + UART_BAUD - 1) / UART_BAUD;
-  if (xSemaphoreTake(strip_dma_done, pdMS_TO_TICKS(wire_ms + 6U)) == pdTRUE)
+  const bool notified = xSemaphoreTake(strip_dma_done, pdMS_TO_TICKS(wire_ms + 6U)) == pdTRUE;
+  const InterruptLock lock;
+  // A single-shot channel stops automatically when all bytes have transferred.
+  // Never reuse the buffer while an incomplete transfer is still enabled.
+  const bool transferred = (REG_READ(GENER_DMA4_REG20_CONF) & GDMA_X_DMA_EN) == 0;
+  const bool disable = this->strip_dma_health_.should_disable(notified, transferred);
+  if (notified && transferred)
     return true;
 
-  const bool transferred = (REG_READ(GENER_DMA4_REG20_CONF) & GDMA_X_DMA_EN) == 0;
   channel.param = 0;
   gdma_ctrl(CMD_GDMA_SET_DMA_ENABLE, &channel);
-  gdma_ctrl(CMD_GDMA_CFG_FIN_INT_ENABLE, &channel);
+  if (disable) {
+    gdma_ctrl(CMD_GDMA_CFG_FIN_INT_ENABLE, &channel);
+    this->strip_dma_ready_ = false;
+    this->strip_dma_fallback_ = true;
+  }
   gdma_ctrl(CMD_GDMA_CLR_FIN_INT_STATUS, &channel);
-  this->strip_dma_ready_ = false;
-  ESP_LOGW(TAG, "Strip DMA completion timed out; using CPU transmission");
   return transferred;
 #else
   (void) frame;
@@ -602,6 +657,9 @@ void SyncBox::cancel_strip_queue_() {
   const InterruptLock lock;
   if (!this->strip_worker_enabled_)
     return;
+#if defined(USE_LIBRETINY_VARIANT_BK7238) && CFG_GENERAL_DMA && !CFG_SUPPORT_BLE
+  strip_timer_worker = nullptr;
+#endif
   this->strip_worker_enabled_ = false;
   this->strip_frame_pending_ = false;
   this->strip_frame_force_ = false;
@@ -648,15 +706,19 @@ void SyncBox::strip_worker_loop_() {
   report.reserve(channels);
   uint32_t generation = 0;
   bool dither = false;
+  TickType_t wait = portMAX_DELAY;
 
   while (true) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    const bool timed_out = ulTaskNotifyTake(pdTRUE, wait) == 0;
     bool force = false, retarget = false;
     uint32_t interpolation_us = 0, smoothing_us = 0;
     {
       const InterruptLock lock;
-      if (!this->strip_worker_enabled_)
+      if (!this->strip_worker_enabled_) {
+        wait = portMAX_DELAY;
         continue;
+      }
+      wait = strip_wait_ticks(this->strip_output_period_us_, portTICK_PERIOD_MS * 1000U);
       if (generation != this->strip_worker_generation_) {
         generation = this->strip_worker_generation_;
         transition.reset();
@@ -673,6 +735,8 @@ void SyncBox::strip_worker_loop_() {
         this->strip_frame_force_ = false;
       }
     }
+    if (timed_out)
+      App.wake_loop_threadsafe();
     const uint32_t now = strip_wire_micros();
     if (retarget)
       transition.retarget(levels, now, interpolation_us, smoothing_us);
@@ -715,14 +779,21 @@ void SyncBox::strip_worker_loop_() {
 }
 
 void SyncBox::consume_strip_output_() {
+  bool fallback, pending;
   {
     const InterruptLock lock;
-    if (!this->strip_colors_pending_)
-      return;
-    this->strip_sent_colors_.swap(this->strip_report_colors_);
-    this->strip_colors_pending_ = false;
+    fallback = this->strip_dma_fallback_;
+    this->strip_dma_fallback_ = false;
+    pending = this->strip_colors_pending_;
+    if (pending) {
+      this->strip_sent_colors_.swap(this->strip_report_colors_);
+      this->strip_colors_pending_ = false;
+    }
   }
-  this->update_average_(this->strip_report_colors_.data(), this->strip_report_colors_.size() / 3U, true);
+  if (fallback)
+    ESP_LOGW(TAG, "Three consecutive strip DMA failures, using CPU transmission");
+  if (pending)
+    this->update_average_(this->strip_report_colors_.data(), this->strip_report_colors_.size() / 3U, true);
 }
 
 void SyncBox::encode_strip_frame_(const uint8_t *rgb, size_t channels, std::vector<uint8_t> &frame) const {
@@ -772,7 +843,8 @@ bool SyncBox::write_strip_frame_(const uint8_t *rgb, size_t channels) {
   delayMicroseconds(3);
   this->last_tx_end_us_ = strip_wire_micros();
   this->last_tx_ms_ = millis();
-  this->frames_out_ = this->frames_out_ + 1U;
+  if (this->log_frames_)
+    this->frames_out_ = this->frames_out_ + 1U;
   return true;
 }
 
@@ -813,6 +885,7 @@ void SyncBox::transmit(const uint8_t *rgb, size_t num_leds, bool light_on) {
 void SyncBox::loop() {
   if (!this->uart_ready_) {
     this->stop_strip_timer_();
+    this->close_raw_socket_();
     this->skip_hdmi_ = true;
     this->set_enable(false);
     ESP_LOGE(TAG, "UART2 stalled, strip powered down. Restart the box to retry");
@@ -867,7 +940,10 @@ void SyncBox::loop() {
   } else if (this->light_ != nullptr) {
     this->output_active_ = false;
     const bool udp = this->source_ == AmbilightSource::UDP;
-    if (source_changed || (udp ? received_udp_frame : received_hdmi_frame)) {
+    // A settings change may reuse an established frame, never a candidate
+    // during the brief handoff to HDMI. This does not refresh the timeout.
+    const bool retune = udp && this->raw_activity_.active() && this->color_.dirty();
+    if (source_changed || retune || (udp ? received_udp_frame : received_hdmi_frame)) {
       if (udp)
         this->prepare_udp_frame_();
       this->publish_video_target_(source_changed);
@@ -883,8 +959,8 @@ void SyncBox::loop() {
 #ifdef USE_SENSOR
   if (this->input_fps_sensor_ != nullptr) {
     const uint32_t period = this->input_frame_period_();
-    const bool first_estimate = period != 0 && this->input_fps_sensor_->state == 0.0f;
-    if (source_changed || !this->input_fps_sensor_->has_state() || first_estimate ||
+    const bool estimate_changed = (period == 0) != (this->input_fps_sensor_->state == 0.0f);
+    if (source_changed || !this->input_fps_sensor_->has_state() || estimate_changed ||
         now - this->last_input_fps_ms_ >= 10000U) {
       this->last_input_fps_ms_ = now;
       const float fps = period == 0 ? 0.0f : std::round(10000000.0f / period) * 0.1f;
@@ -900,22 +976,6 @@ void SyncBox::loop() {
       (int32_t) (now - this->last_tx_ms_) >= (int32_t) this->refresh_interval_ms_)
     this->light_->refresh();
 
-  const uint32_t strip_now = millis();
-  const uint32_t strip_elapsed = strip_now - this->strip_stats_ms_;
-  if (strip_elapsed >= 15000U) {
-    const uint32_t completed = this->frames_out_;
-    this->led_fps_ = (completed - this->stats_frames_out_) * 1000.0f / strip_elapsed;
-    this->stats_frames_out_ = completed;
-    this->strip_stats_ms_ = strip_now;
-  }
-
-  if (now - this->last_stats_ms_ >= 60000) {
-    const float dt = (now - this->last_stats_ms_) / 1000.0f;
-    const uint32_t fin = this->frames_total_;
-    this->video_fps_ = (fin - this->stats_frames_in_) / dt;
-    this->stats_frames_in_ = fin;
-    this->last_stats_ms_ = now;
-  }
 #ifdef USE_TEXT_SENSOR
   if (this->avg_sensor_ != nullptr && this->avg_dirty_ && (uint32_t) (now - this->avg_published_ms_) >= 2000) {
     const Color c = this->avg_color_;
@@ -933,24 +993,6 @@ void SyncBox::loop() {
     this->avg_dirty_ = false;
   }
 #endif
-}
-
-// Rebuild both lookup tables only when calibration changes.
-void SyncBox::rebuild_lut_() {
-  const float span = (float) (this->level_white_ - this->level_black_);
-  for (int c = 0; c < 3; c++) {
-    const float gm = this->video_gamma_ * this->gamma_ch_[c];
-    for (int i = 0; i < 256; i++) {
-      float v = ((float) i - this->level_black_) / (span > 0 ? span : 1.0f);
-      v = clamp(v, 0.0f, 1.0f) * this->wb_[c];
-      v = clamp(v, 0.0f, 1.0f);
-      if (gm != 1.0f)
-        v = powf(v, gm);
-      this->lut_[c][i] = (uint8_t) (v * 255.0f + 0.5f);
-      this->lutf_[c][i] = v * 255.0f;
-    }
-  }
-  this->lut_dirty_ = false;
 }
 
 void SyncBox::update_average_(const uint8_t *rgb, size_t num_leds, bool light_on) {
@@ -1077,6 +1119,7 @@ void SyncBox::update_crop_(const uint8_t *rows, const uint8_t *cols, const uint8
   const bool grows = cand.x0 <= this->crop_.x0 && cand.x1 >= this->crop_.x1 && cand.y0 <= this->crop_.y0 &&
                      cand.y1 >= this->crop_.y1;
   if (this->pending_count_ >= (grows ? CROP_GROW_FRAMES : CROP_SHRINK_FRAMES)) {
+    this->scene_cut_.reset();
     this->crop_ = cand;
     ESP_LOGI(TAG, "Crop: x %u..%u, y %u..%u", cand.x0, cand.x1, cand.y0, cand.y1);
   }
@@ -1140,6 +1183,7 @@ void SyncBox::process_frame_() {
     this->grid_w_ = this->frame_w_;
     this->grid_h_ = this->frame_h_;
     this->grid_sbg2_ = this->frame_sbg2_;
+    this->scene_cut_.reset();
     this->crop_ = Crop{0, 0, uint8_t(this->grid_w_ - 1), uint8_t(this->grid_h_ - 1)};
     this->pending_crop_ = this->crop_;
     this->pending_count_ = 0;
@@ -1176,8 +1220,8 @@ void SyncBox::process_frame_() {
     this->update_crop_(rows, cols, cols_mid);
   }
 
-  if (this->lut_dirty_)
-    this->rebuild_lut_();
+  if (this->color_.prepare())
+    this->scene_cut_.reset();
   this->hdmi_cadence_.observe(this->hdmi_received_us_);
   const size_t n = this->seq_.size();
   const float mix = this->inner_mix_, dim = this->inner_dim_;
@@ -1197,17 +1241,10 @@ void SyncBox::process_frame_() {
       }
     }
     const int cnt = (xb - xa + 1) * (yb - ya + 1);
-    // Interpolate the floating-point lookup table for fractional zone averages.
-    const auto lut = [this, cnt](int c, uint32_t sum) -> float {
-      const float a = (float) sum / (float) cnt;
-      int i = (int) a;
-      if (i >= 255)
-        return this->lutf_[c][255];
-      const float t = a - (float) i;
-      return this->lutf_[c][i] + (this->lutf_[c][i + 1] - this->lutf_[c][i]) * t;
-    };
-    float fr = lut(0, r), fg = lut(1, g), fb = lut(2, b);
-    this->apply_color_tuning_(fr, fg, fb);
+    float fr = this->color_.average(0, r, cnt);
+    float fg = this->color_.average(1, g, cnt);
+    float fb = this->color_.average(2, b, cnt);
+    this->color_.tune(fr, fg, fb);
     // Add only the missing light from the inner region, preserving edge detail.
     if (mix_on) {
       float &vs = this->mix_v_[s];
@@ -1219,14 +1256,14 @@ void SyncBox::process_frame_() {
         for (int y = iya; y <= iyb; y++) {
           const uint8_t *p = f + (y * W + ixa) * 3;
           for (int x = ixa; x <= ixb; x++, p += 3) {
-            mr += this->lut_[0][p[ir]];
-            mg += this->lut_[1][p[ig]];
-            mb += this->lut_[2][p[ib]];
+            mr += this->color_.rounded(0, p[ir]);
+            mg += this->color_.rounded(1, p[ig]);
+            mb += this->color_.rounded(2, p[ib]);
           }
         }
         const float inv = 1.0f / (float) ((iyb - iya + 1) * (ixb - ixa + 1));
         float m_r = (float) mr * inv, m_g = (float) mg * inv, m_b = (float) mb * inv;
-        this->apply_color_tuning_(m_r, m_g, m_b);
+        this->color_.tune(m_r, m_g, m_b);
         const float vm = std::max(m_r, std::max(m_g, m_b)), ve = std::max(fr, std::max(fg, fb));
         vs = vm < vs ? vm : vs + (vm - vs) * mix_att;
         const float lift = mix * (vs - MIX_KNEE) - ve;
@@ -1264,22 +1301,30 @@ Color SyncBox::section_color_(size_t index) const {
 }
 
 void SyncBox::log_stats_() {
-  if ((!this->log_frames_ && !this->log_sections_) || this->frames_total_ - this->last_log_frames_ < 60)
+  if (!this->log_frames_ && !this->log_sections_)
     return;
-  this->last_log_frames_ = this->frames_total_;
-  const uint32_t t0 = micros();
+  const uint32_t captured = this->frames_total_;
+  const uint32_t count = captured - this->last_log_frames_;
+  if (count < 60)
+    return;
+  this->last_log_frames_ = captured;
   if (this->log_frames_) {
+    const uint32_t now = millis();
+    const uint32_t sent = this->frames_out_;
+    const float per_second = 1000.0f / std::max<uint32_t>(1, now - this->last_stats_ms_);
     const uint8_t *f = this->frame_buf_;
     const Color first = this->section_color_(0);
     ESP_LOGI(TAG,
              "frames: %u ok, %u partial, %u dropped; video %.1f fps, strip %.1f fps; pixel0=%02X%02X%02X; "
-             "seg0=%02X%02X%02X; log %u us",
-             (unsigned) this->frames_total_, (unsigned) this->frames_partial_, (unsigned) this->frames_dropped_,
-             this->video_fps_, this->led_fps_, f[0], f[1], f[2], first.r, first.g, first.b, (unsigned) this->log_us_);
+             "seg0=%02X%02X%02X",
+             (unsigned) captured, (unsigned) this->frames_partial_, (unsigned) this->frames_dropped_,
+             count * per_second, (sent - this->stats_frames_out_) * per_second, f[0], f[1], f[2],
+             first.r, first.g, first.b);
+    this->stats_frames_out_ = sent;
+    this->last_stats_ms_ = now;
   }
   if (this->log_sections_)
     this->log_sections_line_();
-  this->log_us_ = micros() - t0;
 }
 
 // Log every zone in wire order, keeping each line within the ESPHome log buffer.
@@ -1500,23 +1545,25 @@ void SyncBoxLight::write_precision_(bool force) {
   const bool fading_off = this->fade_ == Fade::POWER_OFF;
   for (size_t i = 0; i < this->vid_f_.size(); ++i) {
     float target = fading_off ? 0.0f : std::clamp(this->vid_f_[i] * gain, 0.0f, 255.0f);
+    if (!std::isfinite(target))
+      target = 0.0f;
     if (!video)
       target = 255.0f * this->state_parent_->gamma_correct_lut(target * this->light_correction_[i % 3] / 255.0f);
-    const float v = blend < 1.0f ? this->fade_from_[i] + (target - this->fade_from_[i]) * blend : target;
+    float v = blend < 1.0f ? this->fade_from_[i] + (target - this->fade_from_[i]) * blend : target;
+    v = std::isfinite(v) ? std::clamp(v, 0.0f, 255.0f) : 0.0f;
     this->rendered_[i] = v;
     this->strip_target_levels_[i] = static_cast<uint16_t>(v * 256.0f + 0.5f);
   }
   // Source and power fades already generate intermediate targets in this task.
-  const bool video_transition = this->fade_ == Fade::NONE;
-  const uint32_t interpolation_us = video_transition ? this->parent_->interpolation_period() : 0U;
-  const uint32_t smoothing_us = video_transition ? this->parent_->output_smoothing_us() : 0U;
+  const auto timing = this->fade_ == Fade::NONE ? this->parent_->output_timing() : VideoTiming{};
   if (use_worker) {
     this->fallback_transition_.reset();
-    this->parent_->queue_strip_levels(this->strip_target_levels_, interpolation_us, smoothing_us, dither, force);
+    this->parent_->queue_strip_levels(this->strip_target_levels_, timing.interpolation_us, timing.smoothing_us,
+                                      dither, force);
     return;
   }
 
-  this->fallback_transition_.retarget(this->strip_target_levels_, now, interpolation_us, smoothing_us);
+  this->fallback_transition_.retarget(this->strip_target_levels_, now, timing.interpolation_us, timing.smoothing_us);
   bool changed = false;
   for (size_t i = 0; i < this->vid_f_.size(); ++i) {
     const uint16_t target = this->fallback_transition_.level(i);
@@ -1547,6 +1594,8 @@ void SyncBoxLight::reset_precision() {
 }
 
 void SyncBoxLight::begin_source_transition(uint32_t duration_us) {
+  this->fallback_transition_.reset();
+  std::fill(this->dith_err_.begin(), this->dith_err_.end(), 0);
   if (this->fade_ == Fade::POWER_OFF)
     return;
   if (this->fade_ == Fade::POWER_ON) {

@@ -24,11 +24,13 @@ If you prefer a wired installation, see matiserv’s [UART connection diagram](h
 
 ### Updating and connecting
 
+**Updating from 1.1.0.** Replace the YAML and the entire `components/hdmi_syncbox` directory together. Keep your strip layout and custom UDP port. The same `secrets.yaml` works without changes.
+
 **Updating from 1.0.0.** Add a unique `syncbox_web_password` to `secrets.yaml`. Keep `syncbox_api_key`, the device name and the strip layout unchanged. Replace the YAML and the entire `components/hdmi_syncbox` directory together. In Device Builder, choose **hdmi-syncbox → Install → Wirelessly**. Native [ESPHome OTA](https://esphome.io/components/ota/esphome/#encryption) now requires encryption with the API key. Back up the key before updating.
 
 If you used nonzero **Color: mix** settings, check them after the update. Version 1.0.0 applied every pair in reverse. To reproduce the old colors, exchange the two values in each pair (R/G, R/B and G/B).
 
-After installation, add the ESPHome device in Home Assistant or open its IP address in a browser. Sign in as `admin` with `syncbox_web_password`. The [web interface](https://esphome.io/components/web_server/) uses HTTP Digest authentication without HTTPS. UDP RAW accepts packets from any reachable sender. Keep the box on a trusted LAN and do not forward its ports to the internet.
+After installation, add the ESPHome device in Home Assistant or open its IP address in a browser. Sign in as `admin` with `syncbox_web_password`. The [web interface](https://esphome.io/components/web_server/) uses HTTP Digest authentication without HTTPS. By default, UDP RAW accepts packets from any reachable sender. Keep the box on a trusted LAN and do not forward its ports to the internet.
 
 ## Using the backlight
 
@@ -42,6 +44,10 @@ A short press of the physical button toggles the light. **Holding the button for
 
 For the supplied strip, select **UDP RAW** in HyperHDR, Hyperion.NG or another compatible sender. Enter the box’s IP address, set the port to **5568** and choose **28 zones** with **BRG** color order. Arrange the zones in the sender to match how you mounted the strip.
 
+Set `udp_port` and `udp_from` under `substitutions`. The default `0.0.0.0` allows any sender. To accept only your HyperHDR computer, enter its IPv4 address. The filter checks the source address and provides no authentication. Each 28-zone packet must contain exactly 84 bytes without a header.
+
+The box listens only while Wi-Fi is connected, the light is switched on and Ambilight is selected. A disconnect clears the frame-rate estimate and any unconfirmed packet. An established stream keeps its last frame until `udp_timeout` from the last valid packet. Changing calibration updates that frame without extending the timeout.
+
 For HDMI, set the starting corner and direction with `strip_start_corner` and `strip_direction` under `substitutions` at the top of the YAML. If you replace the strip, also check the zone counts for each side and the `strip_color_order` setting before building. Use the same total zone count and color order in the UDP RAW sender.
 
 Start at 30 or 60 FPS. If you use smoothing and color correction on the box, disable the equivalent settings on the sender to avoid processing the picture twice.
@@ -52,7 +58,7 @@ Start at 30 or 60 FPS. If you use smoothing and color correction on the box, dis
 
 The box can respond faster to sudden changes in the picture. **Ambilight cut detection** sets the sensitivity and **Ambilight cut boost** controls how much the box shortens smoothing and interpolation during the change. Both controls range from 0 to 10, with defaults of 5 and 8 respectively. Set detection to zero to disable recognition, or boost to zero to keep normal transition timing.
 
-**Ambilight interpolation** creates intermediate colors between frames and adapts the transition duration to the input frame rate. **Ambilight dithering** helps reproduce subtle shades at low brightness. The box selects the output rate from the zone count and strip reset time and hides either control if the rate is too low for that feature. Smoothing remains available at every supported strip length.
+**Ambilight interpolation** creates intermediate colors between frames and adapts the transition duration to the input frame rate. **Ambilight dithering** helps reproduce subtle shades at low brightness. The box selects the output rate from the zone count and strip reset time and hides either control if the rate is too low for that feature. Smoothing remains available at every supported strip length. Steady manual light and Ambilight standby use fixed levels. Dithering can run during fades and stops when the light settles.
 
 **Color** settings apply to both inputs. Start with black and white levels, adjust RGB balance on a neutral white image, then fine-tune gamma and saturation. Gamma B multiplies the common gamma for blue, while channel mixing adjusts saturated colors and preserves neutral grays.
 
@@ -64,7 +70,7 @@ If the backlight stays in standby, check **Ambilight source** and **HDMI signal*
 
 **Input FPS** and **Average color** are disabled by default in Home Assistant. If the backlight occasionally lags despite a stable average FPS, check the sender’s Wi-Fi band and access point. Short gaps between packets can be hard to spot in an average.
 
-To run the hardware-independent tests from the project root, use `g++ -std=c++17 tests/test_firmware.cpp -o /tmp/test_firmware && /tmp/test_firmware`. The tests cover input timeouts, frame validation, interpolation, smoothing and dithering. A successful build still needs a check on the box for actual strip timing and signal quality.
+Run `sh tests/run.sh` from the project root with a C++17 compiler to test input selection, capture validation, calibration, interpolation, smoothing, dithering and output faults. With ESPHome and `secrets.yaml` available, run `sh tests/test_config.sh` for the sender filter and pin conflicts. Verify actual strip timing and signal quality on the box.
 
 ## Credits and license
 
