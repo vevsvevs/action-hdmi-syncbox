@@ -72,7 +72,7 @@ After three consecutive DMA faults, the CPU temporarily feeds UART2. The render 
 
 If DMA cannot stop or UART2 stalls, the box powers down the strip to prevent conflicting writes. Restart the box to retry after this fault.
 
-Run `sh tests/run.sh` from the project root with a C++17 compiler to test input selection, capture validation, calibration, interpolation, smoothing, dithering and output faults. With ESPHome and `secrets.yaml` available, run `sh tests/test_config.sh` for the sender filter and pin conflicts. Verify actual strip timing and signal quality on the box.
+Run `sh tests/run.sh` from the project root with a C++17 compiler to test input selection, capture validation, calibration, interpolation, smoothing, dithering and output faults. With ESPHome and `secrets.yaml` available, run `sh tests/test_config.sh` to check the sender filter, frame size, black and white levels, and pin conflicts. Verify actual strip timing and signal quality on the box.
 
 ## Credits and license
 

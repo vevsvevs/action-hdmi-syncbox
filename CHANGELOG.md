@@ -5,7 +5,7 @@
 ### Updating from 1.0.0
 
 - Update the YAML and the entire `components/hdmi_syncbox` directory together. Keep the device name, strip layout, custom UDP port and API key. Back up the key before updating. Native OTA now requires encryption with that key.
-- Add a unique `syncbox_web_password` to `secrets.yaml` and sign in as `admin`. The web interface uses Digest authentication. Firmware updates over HTTP are disabled. Factory reset requires holding the physical button for 10 seconds.
+- Add a unique `syncbox_web_password` to `secrets.yaml` and sign in as `admin`. The regular web interface uses Digest authentication and has firmware uploads disabled. Factory reset requires holding the physical button for 10 seconds.
 - Correct the six channel-mixing controls. To reproduce a custom 1.0.0 calibration, swap the two values in each R/G, R/B and G/B pair.
 
 ### Video and lighting

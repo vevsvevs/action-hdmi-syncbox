@@ -25,6 +25,15 @@ esphome -s udp_from 192.0.2.7 config "$profile" >/dev/null
 cp "$profile" "$tmp"
 expect_rejection "is not a valid IPv4 address" -s udp_from invalid
 
+# The stock 16 x 16 RGB grid needs exactly 768 bytes.
+sed '/^  video:$/a\
+    frame_size: 767' "$profile" >"$tmp"
+expect_rejection "frame_size must fit the stock RGB grid"
+
+sed '/^  video:$/i\
+  ambilight: {black_level: 100, white_level: 100}' "$profile" >"$tmp"
+expect_rejection "white_level must be greater than black_level"
+
 sed 's/^  hardware_uart:.*/  hardware_uart: UART2/; s/^  baud_rate:.*/  baud_rate: 115200/' "$profile" >"$tmp"
 expect_rejection "The strip uses UART2"
 

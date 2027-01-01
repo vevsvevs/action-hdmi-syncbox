@@ -103,8 +103,9 @@ static void test_capture() {
 
   std::vector<uint8_t> rx(capture_capacity(768));
   const auto parse = [&]() { return parse_capture(rx.data(), 768, marker, 16, 16, frame); };
-  for (uint8_t w : {0, 1, 16, 48, 49}) {
-    for (uint8_t h : {0, 1, 16, 27, 28}) {
+  // Exercise every supported SBG2 grid and both sides of each dimension limit.
+  for (uint8_t w = 0; w <= 49; ++w) {
+    for (uint8_t h = 0; h <= 28; ++h) {
       prepare_capture(rx.data(), 768, marker);
       const uint8_t header[] = {'S', 'B', 'G', '2', w, h, uint8_t(~w), uint8_t(~h),
                                 0, 0, 0, 1, 0x5A, 0xA5, 0xC3, 0x3C};
@@ -123,6 +124,7 @@ static void test_capture() {
       rx[9] = checksum & 255;
       rx[10] = checksum >> 8;
       assert(parse() == CaptureStatus::IMAGE && frame.sbg2 && frame.bytes() == bytes);
+      assert(frame.width == w && frame.height == h && frame.pixels == rx.data() + SBG2_HEADER);
       for (size_t index : {size_t(6), size_t(11), size_t(14), SBG2_HEADER, SBG2_HEADER + bytes}) {
         rx[index] ^= 1;
         assert(parse() == CaptureStatus::INVALID);
