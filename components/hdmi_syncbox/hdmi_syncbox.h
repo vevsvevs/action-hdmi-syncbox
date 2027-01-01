@@ -4,9 +4,7 @@
 
 #include <algorithm>
 #include <array>
-#include <cstring>
 #include <memory>
-#include <string>
 #include <vector>
 
 #include "frame_timing.h"
@@ -121,7 +119,11 @@ class SyncBox : public Component {
     if (this->inner_mix_ <= 0.0f)
       std::fill(this->mix_v_.begin(), this->mix_v_.end(), 0.0f);
   }
-  void set_inner_dim(float s) { this->inner_dim_ = clamp(s, 0.0f, 1.0f); }
+  void set_inner_dim(float s) {
+    this->inner_dim_ = clamp(s, 0.0f, 1.0f);
+    if (this->inner_dim_ == 0.0f)
+      std::fill(this->mix_d_.begin(), this->mix_d_.end(), 0.0f);
+  }
   // Normalize each output row to keep neutral grays unchanged.
   void set_color_mix(uint8_t out, uint8_t in, float v) {
     if (out > 2 || in > 2 || out == in || v != v)
@@ -199,6 +201,7 @@ class SyncBox : public Component {
   void set_udp_timeout(uint32_t ms) { this->raw_timeout_ms_ = ms; }
   void set_source_transition(uint32_t ms) { this->source_transition_us_ = ms * 1000; }
   bool uses_video_brightness() const { return this->source_ != AmbilightSource::MANUAL; }
+  float video_brightness() const { return this->video_brightness_; }
   const char *get_source() const;
   void set_enable(bool on);
   bool is_enabled() const { return this->enabled_; }
@@ -214,7 +217,8 @@ class SyncBox : public Component {
 
  protected:
   void build_sequence_();
-  bool process_frame_();
+  void process_frame_();
+  Color section_color_(size_t index) const;
   void open_raw_socket_(uint32_t now);
   bool poll_raw_(uint32_t now);
   bool update_source_();
@@ -231,7 +235,7 @@ class SyncBox : public Component {
   void encode_strip_frame_(const uint8_t *rgb, size_t channels, std::vector<uint8_t> &frame) const;
   void setup_strip_dma_();
   bool write_strip_dma_(const uint8_t *frame, size_t bytes);
-  void write_strip_frame_(const uint8_t *frame, size_t bytes);
+  bool write_strip_frame_(const uint8_t *rgb, size_t channels);
   void strip_worker_loop_();
   void cancel_strip_queue_();
   void update_crop_(const uint8_t *lum_rows, const uint8_t *lum_cols, const uint8_t *lum_cols_mid);
@@ -250,7 +254,7 @@ class SyncBox : public Component {
   uint32_t last_tx_end_us_{0};
   volatile uint32_t last_tx_ms_{0};
   uint32_t refresh_interval_ms_{1000};  // Zero disables periodic refresh.
-  bool uart_ready_{false};
+  volatile bool uart_ready_{false};
   volatile bool strip_dma_ready_{false};
   bool strip_worker_enabled_{false};
   bool strip_frame_pending_{false};
@@ -339,15 +343,13 @@ class SyncBox : public Component {
   uint8_t pending_count_{0};
   FrameCadence hdmi_cadence_, udp_cadence_;
   SceneCutDetector scene_cut_;
-  std::vector<float> hdmi_levels_, udp_levels_;
-  std::vector<Color> seg_colors_;
+  std::vector<float> video_levels_;
 
   SyncBoxMode mode_{MODE_LIGHT};
   AmbilightSource source_{AmbilightSource::MANUAL};
   UdpActivity raw_activity_;
   std::unique_ptr<socket::Socket> raw_socket_;
   std::vector<uint8_t> raw_packet_, raw_rgb_;
-  std::vector<float> aux_levels_;
   uint16_t raw_port_{5568};
   uint32_t raw_timeout_ms_{1000};
   uint32_t raw_retry_ms_{0};
@@ -409,7 +411,7 @@ class SyncBoxLight : public light::AddressableLight, public light::LightRemoteVa
   void set_max_refresh_rate(uint32_t us) { this->max_refresh_rate_ = us; }
   void set_correction(float red, float green, float blue, float white = 1.0f) {
     AddressableLight::set_correction(red, green, blue, white);
-    this->animation_correction_ = {red, green, blue};
+    this->light_correction_ = {red, green, blue};
   }
 
   bool is_on() const {
@@ -432,9 +434,10 @@ class SyncBoxLight : public light::AddressableLight, public light::LightRemoteVa
     const float scale = 255.0f * v.get_color_brightness();
     return {v.get_red() * scale, v.get_green() * scale, v.get_blue() * scale};
   }
-  void render_animation();
+  void render_animation(bool force);
+  void render_manual(bool force);
   // Keep fractional RGB levels until the final strip conversion.
-  void push_video_f(const float *rgb, size_t n, bool repeat = true);
+  void push_video_f(const std::vector<float> &levels, bool force);
   void refresh_video_output() { this->write_precision_(false); }
   void set_dithering(bool on) { this->dither_ = on; }
   bool get_dithering() const { return this->dither_; }
@@ -451,10 +454,11 @@ class SyncBoxLight : public light::AddressableLight, public light::LightRemoteVa
   std::vector<uint8_t> output_rgb_;
   std::vector<uint16_t> strip_target_levels_;
   StripTransition fallback_transition_;
-  std::array<float, 3> animation_correction_{1.0f, 1.0f, 1.0f};
+  std::array<float, 3> light_correction_{1.0f, 1.0f, 1.0f};
   SyncBox *parent_{nullptr};
   uint16_t num_leds_{0};
   uint32_t last_refresh_{0};
+  bool manual_dirty_{true}, refresh_pending_{false}, force_pending_{false};
   uint32_t manual_transition_ms_{0};
   bool resume_effect_{false};
   bool was_off_{true};

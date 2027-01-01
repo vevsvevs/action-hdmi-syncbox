@@ -1,0 +1,29 @@
+name: Firmware
+on:
+  push:
+    paths:
+      - "components/**"
+      - "tests/**"
+      - "hdmi_syncbox.yaml"
+      - "secrets.yaml.example"
+      - ".github/workflows/firmware.yml"
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Test capture, input selection and rendering
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -O2 tests/test_firmware.cpp -o /tmp/test_firmware
+          /tmp/test_firmware
+      - name: Compile for BK7238 with temporary credentials
+        run: |
+          key=$(openssl rand -base64 32)
+          sed "s|replace-with-a-base64-encoded-32-byte-key|$key|" secrets.yaml.example > secrets.yaml
+          docker run --rm -v "$PWD:/config" ghcr.io/esphome/esphome:2026.12.3 compile hdmi_syncbox.yaml

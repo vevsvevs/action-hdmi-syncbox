@@ -23,11 +23,12 @@ class UdpActivity {
     this->last_packet_ = now;
   }
 
-  void expire(uint32_t now, uint32_t timeout_ms) {
-    if (this->active_ && now - this->last_packet_ >= timeout_ms)
-      this->reset();
-    else if (!this->active_ && this->candidate_ && now - this->last_packet_ > 400U)
-      this->candidate_ = false;
+  bool expire(uint32_t now, uint32_t timeout_ms) {
+    const uint32_t gap = now - this->last_packet_;
+    if (!this->candidate_ || (gap < timeout_ms && (this->active_ || gap <= 400U)))
+      return false;
+    this->reset();
+    return true;
   }
 
   void reset() { *this = {}; }
@@ -43,15 +44,14 @@ class UdpActivity {
 // stray captures cannot keep the last image marked as live indefinitely.
 class HdmiActivity {
  public:
-  bool update(uint32_t now, bool received, bool input_ok, uint32_t timeout_ms) {
-    if (!input_ok) {
+  bool update(uint32_t now, bool received, uint32_t timeout_ms) {
+    // Expire before counting a new frame, even when the main loop was delayed.
+    if (this->active_ && now - this->last_confirmed_ >= timeout_ms)
       *this = {};
-      return false;
-    }
+    if (now - this->last_frame_ > MAX_FRAME_GAP_MS || now - this->last_frame_ >= timeout_ms)
+      this->consecutive_ = 0;
 
     if (received) {
-      if (now - this->last_frame_ > MAX_FRAME_GAP_MS)
-        this->consecutive_ = 0;
       this->last_frame_ = now;
       if (this->consecutive_ < MIN_CONSECUTIVE_FRAMES)
         ++this->consecutive_;
@@ -61,8 +61,6 @@ class HdmiActivity {
       }
     }
 
-    if (this->active_ && now - this->last_confirmed_ >= timeout_ms)
-      this->active_ = false;
     return this->active_;
   }
 

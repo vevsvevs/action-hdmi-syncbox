@@ -2,7 +2,8 @@
 
 from esphome import pins
 import esphome.codegen as cg
-from esphome.components import binary_sensor, sensor, socket, switch, text_sensor
+from esphome.components import binary_sensor, libretiny, sensor, socket, switch, text_sensor
+from esphome.components.libretiny.const import FAMILY_BK7238
 from esphome.components.light.effects import register_addressable_effect
 from esphome.components.light.types import AddressableLightEffect
 import esphome.config_validation as cv
@@ -10,8 +11,8 @@ from esphome.const import (
     CONF_BRIGHTNESS,
     CONF_ENABLE_PIN,
     CONF_ID,
-    CONF_INVERTED,
     CONF_GAMMA_CORRECT,
+    CONF_INVERTED,
     CONF_NAME,
     CONF_NUMBER,
 )
@@ -37,6 +38,9 @@ CONF_VIDEO = "video"
 CONF_AMBILIGHT = "ambilight"
 CONF_DITHERING_SWITCH = "dithering_switch"
 CONF_INTERPOLATION_SWITCH = "interpolation_switch"
+CONF_UDP_PORT = "udp_port"
+CONF_UDP_TIMEOUT = "udp_timeout"
+CONF_SOURCE_TRANSITION = "source_transition"
 
 # Conservative budget based on BK7238 measurements with 28 zones at 800 Hz.
 ZONE_UPDATES_PER_SECOND = 28 * 700
@@ -129,6 +133,11 @@ LAYOUT_SCHEMA = cv.All(
     _validate_layout,
 )
 
+TIMEOUT = cv.All(
+    cv.positive_time_period_milliseconds,
+    cv.Range(min=cv.TimePeriod(milliseconds=1), max=cv.TimePeriod(milliseconds=0xFFFFFFFF)),
+)
+
 AMBILIGHT_SCHEMA = cv.Schema(
     {
         cv.Optional(CONF_SMOOTHING_MS, default=45): cv.int_range(min=0, max=500),
@@ -158,11 +167,9 @@ VIDEO_SCHEMA = cv.Schema(
         cv.Optional(CONF_PIXEL_ORDER, default="RGB"): cv.one_of(*ORDERS, upper=True),
         cv.Optional(CONF_DEPTH, default=3): cv.int_range(min=1, max=8),
         cv.Optional(CONF_LETTERBOX_DETECTION, default=True): cv.boolean,
-        cv.Optional(
-            CONF_SIGNAL_TIMEOUT, default="1000ms"
-        ): cv.positive_time_period_milliseconds,
+        cv.Optional(CONF_SIGNAL_TIMEOUT, default="1s"): TIMEOUT,
         cv.Optional(CONF_LOG_FRAMES, default=False): cv.boolean,
-        cv.Optional(CONF_INNER_MIX, default=0.0): cv.percentage,
+        cv.Optional(CONF_INNER_MIX, default=0.0): cv.All(cv.percentage, cv.Range(max=0.5)),
         cv.Optional(CONF_INNER_DIM, default=0.0): cv.percentage,
     }
 )
@@ -175,7 +182,21 @@ OUTPUT_SWITCH_SCHEMA = switch.switch_schema(
 ).extend(cv.COMPONENT_SCHEMA)
 
 
-def _output_options(config):
+def _validate_settings(config):
+    video = config[CONF_VIDEO]
+    required = video[CONF_GRID_WIDTH] * video[CONF_GRID_HEIGHT] * 3
+    if video[CONF_ENABLED] and video[CONF_FRAME_SIZE] < required:
+        raise cv.Invalid(
+            f"frame_size must fit the stock RGB grid (at least {required} bytes)",
+            path=[CONF_VIDEO, CONF_FRAME_SIZE],
+        )
+    levels = config[CONF_AMBILIGHT]
+    if levels[CONF_BLACK_LEVEL] >= levels[CONF_WHITE_LEVEL]:
+        raise cv.Invalid(
+            "white_level must be greater than black_level",
+            path=[CONF_AMBILIGHT, CONF_WHITE_LEVEL],
+        )
+
     # Remove unavailable entities before ESPHome resolves IDs and automations.
     rate = _render_rate(config[CONF_LAYOUT])
     if rate < MIN_DITHER_HZ:
@@ -185,18 +206,16 @@ def _output_options(config):
     return config
 
 
-def _network_sockets(config):
-    socket.consume_sockets(1, "hdmi_syncbox_raw_udp", socket.SocketType.UDP)(config)
-    return config
-
-
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(SyncBox),
             cv.Optional(
                 CONF_REFRESH_INTERVAL, default="1s"
-            ): cv.positive_time_period_milliseconds,
+            ): cv.All(
+                cv.positive_time_period_milliseconds,
+                cv.Range(max=cv.TimePeriod(milliseconds=0x7FFFFFFF)),
+            ),
             cv.Optional(CONF_AVERAGE_COLOR): text_sensor.text_sensor_schema(),
             cv.Optional(
                 CONF_ENABLE_PIN, default={CONF_NUMBER: "P24", CONF_INVERTED: True}
@@ -205,14 +224,17 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_COLOR_ORDER, default="BRG"): cv.one_of(*ORDERS, upper=True),
             cv.Optional(
                 CONF_RESET_TIME, default="300us"
-            ): cv.positive_time_period_microseconds,
+            ): cv.All(
+                cv.positive_time_period_microseconds,
+                cv.Range(min=cv.TimePeriod(microseconds=1), max=cv.TimePeriod(milliseconds=100)),
+            ),
             cv.Optional(CONF_VIDEO, default={}): VIDEO_SCHEMA,
-            cv.Optional("udp_port", default=5568): cv.port,
-            cv.Optional("udp_timeout", default="1s"): cv.positive_time_period_milliseconds,
+            cv.Optional(CONF_UDP_PORT, default=5568): cv.port,
+            cv.Optional(CONF_UDP_TIMEOUT, default="1s"): TIMEOUT,
             cv.Optional(CONF_AMBILIGHT, default={}): AMBILIGHT_SCHEMA,
             cv.Optional(CONF_DITHERING_SWITCH): OUTPUT_SWITCH_SCHEMA,
             cv.Optional(CONF_INTERPOLATION_SWITCH): OUTPUT_SWITCH_SCHEMA,
-            cv.Optional("source_transition", default="250ms"): cv.All(
+            cv.Optional(CONF_SOURCE_TRANSITION, default="250ms"): cv.All(
                 cv.positive_time_period_milliseconds, cv.Range(max=cv.TimePeriod(seconds=5))
             ),
             cv.Optional(CONF_INPUT_FPS): sensor.sensor_schema(
@@ -223,16 +245,17 @@ CONFIG_SCHEMA = cv.All(
         }
     ).extend(cv.COMPONENT_SCHEMA),
     cv.only_on(["bk72xx"]),
-    _output_options,
-    _network_sockets,
+    libretiny.only_on_family(supported=FAMILY_BK7238),
+    _validate_settings,
+    socket.consume_sockets(1, "hdmi_syncbox_raw_udp", socket.SocketType.UDP),
 )
 
 
 async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
-    cg.add(var.set_udp_port(config["udp_port"]))
-    cg.add(var.set_udp_timeout(config["udp_timeout"]))
+    cg.add(var.set_udp_port(config[CONF_UDP_PORT]))
+    cg.add(var.set_udp_timeout(config[CONF_UDP_TIMEOUT]))
     rate = _render_rate(config[CONF_LAYOUT])
     cg.add(var.set_output_limits(rate, rate >= MIN_DITHER_HZ, rate >= MIN_INTERPOLATION_HZ))
     for key in (CONF_INTERPOLATION_SWITCH, CONF_DITHERING_SWITCH):
@@ -240,7 +263,7 @@ async def to_code(config):
             control = await switch.new_switch(config[key])
             await cg.register_component(control, config[key])
             cg.add(control.set_output(var, key == CONF_DITHERING_SWITCH))
-    cg.add(var.set_source_transition(config["source_transition"]))
+    cg.add(var.set_source_transition(config[CONF_SOURCE_TRANSITION]))
 
     pin = await cg.gpio_pin_expression(config[CONF_ENABLE_PIN])
     cg.add(var.set_enable_pin(pin))

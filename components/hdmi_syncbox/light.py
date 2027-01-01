@@ -18,6 +18,13 @@ CONFIG_SCHEMA = light.ADDRESSABLE_LIGHT_SCHEMA.extend(
         cv.Optional(CONF_NUM_LEDS, default=0): cv.int_range(min=0, max=256),
         cv.Optional(CONF_MAX_REFRESH_RATE): cv.positive_time_period_microseconds,
         cv.Optional("dithering", default=True): cv.boolean,
+        # Video bypasses the ESPHome effect buffer used to estimate current.
+        cv.Optional("power_estimation"): cv.invalid(
+            "Power estimation and current limiting cannot track the Sync Box video output"
+        ),
+        cv.Optional("power_supply"): cv.invalid(
+            "Use hdmi_syncbox.enable_pin to control strip power"
+        ),
     }
 )
 
