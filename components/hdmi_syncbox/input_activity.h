@@ -1,6 +1,6 @@
 #pragma once
 
-#include "frame_timing.h"
+#include <cstdint>
 
 namespace esphome::hdmi_syncbox {
 
@@ -14,62 +14,44 @@ constexpr AmbilightSource select_ambilight_source(bool armed, bool hdmi, bool ud
   return hdmi ? AmbilightSource::HDMI : AmbilightSource::MANUAL;
 }
 
-// Call update() before draining the socket. A brief connection loss can
-// preserve the displayed frame, but never a candidate or old timing samples.
 class UdpActivity {
  public:
-  void update(uint32_t now, uint32_t timeout_ms, bool armed, bool connected) {
-    if (this->state_ == State::IDLE)
-      return;
-    const uint32_t age = now - this->last_packet_;
-    if (!armed || age >= timeout_ms || (!this->active() && (!connected || age > ACQUIRE_MS))) {
-      this->reset();
-    } else if (!connected && this->state_ == State::LIVE) {
-      this->state_ = State::HOLD;
-      this->cadence_ = {};
-    }
+  void packet(uint32_t now) {
+    if (this->candidate_ && now - this->last_packet_ <= 400U)
+      this->active_ = true;
+    this->candidate_ = true;
+    this->last_packet_ = now;
   }
 
-  void received(uint32_t now, uint32_t now_us, uint32_t count) {
-    if (count == 0)
-      return;
-    this->state_ = count > 1 || this->state_ != State::IDLE ? State::LIVE : State::CANDIDATE;
-    this->last_packet_ = now;
-    this->cadence_.observe_udp(now_us, count);
+  void expire(uint32_t now, uint32_t timeout_ms) {
+    if (this->active_ && now - this->last_packet_ >= timeout_ms)
+      this->reset();
+    else if (!this->active_ && this->candidate_ && now - this->last_packet_ > 400U)
+      this->candidate_ = false;
   }
 
   void reset() { *this = {}; }
-  bool active() const { return this->state_ == State::LIVE || this->state_ == State::HOLD; }
-  uint32_t period() const { return this->cadence_.period(); }
+  bool active() const { return this->active_; }
 
  private:
-  enum class State : uint8_t { IDLE, CANDIDATE, LIVE, HOLD };
-  static constexpr uint32_t ACQUIRE_MS = 400;
-  FrameCadence cadence_;
   uint32_t last_packet_{0};
-  State state_{State::IDLE};
+  bool candidate_{false};
+  bool active_{false};
 };
-
-constexpr bool accept_packet(size_t size, size_t expected, uint32_t sender, uint32_t allowed) {
-  return size == expected && (allowed == 0 || sender == allowed);
-}
 
 // A short burst acquires the signal. Once acquired, isolated corrupt or
 // stray captures cannot keep the last image marked as live indefinitely.
 class HdmiActivity {
  public:
-  bool recently_confirmed(uint32_t now) const {
-    return this->active_ && now - this->last_confirmed_ < MAX_FRAME_GAP_MS;
-  }
-
-  bool update(uint32_t now, bool received, uint32_t timeout_ms) {
-    // Expire before counting a new frame, even when the main loop was delayed.
-    if (this->active_ && now - this->last_confirmed_ >= timeout_ms)
+  bool update(uint32_t now, bool received, bool input_ok, uint32_t timeout_ms) {
+    if (!input_ok) {
       *this = {};
-    if (now - this->last_frame_ > MAX_FRAME_GAP_MS || now - this->last_frame_ >= timeout_ms)
-      this->consecutive_ = 0;
+      return false;
+    }
 
     if (received) {
+      if (now - this->last_frame_ > MAX_FRAME_GAP_MS)
+        this->consecutive_ = 0;
       this->last_frame_ = now;
       if (this->consecutive_ < MIN_CONSECUTIVE_FRAMES)
         ++this->consecutive_;
@@ -79,6 +61,8 @@ class HdmiActivity {
       }
     }
 
+    if (this->active_ && now - this->last_confirmed_ >= timeout_ms)
+      this->active_ = false;
     return this->active_;
   }
 

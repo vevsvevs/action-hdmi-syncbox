@@ -1,32 +1,19 @@
 """Eurodomest / LSC HDMI Sync Box (2. gen, T1-U / BK7238) - ESPHome component."""
 
-from math import ceil
-
 from esphome import pins
 import esphome.codegen as cg
-from esphome.components import binary_sensor, libretiny, sensor, socket, switch, text_sensor
-from esphome.components.libretiny.const import CONF_UART_PORT, FAMILY_BK7238
+from esphome.components import binary_sensor, sensor, socket, switch, text_sensor
 from esphome.components.light.effects import register_addressable_effect
 from esphome.components.light.types import AddressableLightEffect
 import esphome.config_validation as cv
-import esphome.final_validate as fv
 from esphome.const import (
-    CONF_BAUD_RATE,
     CONF_BRIGHTNESS,
-    CONF_EFFECTS,
     CONF_ENABLE_PIN,
-    CONF_FRAMEWORK,
-    CONF_GAMMA_CORRECT,
-    CONF_HARDWARE_UART,
     CONF_ID,
     CONF_INVERTED,
-    CONF_LIGHT,
-    CONF_LOGGER,
+    CONF_GAMMA_CORRECT,
     CONF_NAME,
     CONF_NUMBER,
-    CONF_OPTIONS,
-    CONF_PLATFORM,
-    PLATFORM_BK72XX,
 )
 
 CODEOWNERS = ["@vevsvevs"]
@@ -50,10 +37,6 @@ CONF_VIDEO = "video"
 CONF_AMBILIGHT = "ambilight"
 CONF_DITHERING_SWITCH = "dithering_switch"
 CONF_INTERPOLATION_SWITCH = "interpolation_switch"
-CONF_UDP_FROM = "udp_from"
-CONF_UDP_PORT = "udp_port"
-CONF_UDP_TIMEOUT = "udp_timeout"
-CONF_SOURCE_TRANSITION = "source_transition"
 
 # Conservative budget based on BK7238 measurements with 28 zones at 800 Hz.
 ZONE_UPDATES_PER_SECOND = 28 * 700
@@ -107,12 +90,8 @@ def zone_count(layout):
     return sum(layout[side] for side in (CONF_LEFT, CONF_TOP, CONF_RIGHT, CONF_BOTTOM))
 
 
-def _render_rate(config):
-    zones = zone_count(config[CONF_LAYOUT])
-    # Each RGB bit is an 8-bit UART symbol (6N1) at 6.5 Mbaud.
-    wire_us = ceil(zones * 24 * 8 / 6.5)
-    period_us = wire_us + config[CONF_RESET_TIME].total_microseconds + 3
-    return min(MAX_RENDER_HZ, ZONE_UPDATES_PER_SECOND // zones, 1_000_000 // period_us)
+def _render_rate(layout):
+    return min(MAX_RENDER_HZ, ZONE_UPDATES_PER_SECOND // zone_count(layout))
 
 
 def _validate_layout(value):
@@ -150,11 +129,6 @@ LAYOUT_SCHEMA = cv.All(
     _validate_layout,
 )
 
-TIMEOUT = cv.All(
-    cv.positive_time_period_milliseconds,
-    cv.Range(min=cv.TimePeriod(milliseconds=1), max=cv.TimePeriod(milliseconds=0xFFFFFFFF)),
-)
-
 AMBILIGHT_SCHEMA = cv.Schema(
     {
         cv.Optional(CONF_SMOOTHING_MS, default=45): cv.int_range(min=0, max=500),
@@ -184,42 +158,26 @@ VIDEO_SCHEMA = cv.Schema(
         cv.Optional(CONF_PIXEL_ORDER, default="RGB"): cv.one_of(*ORDERS, upper=True),
         cv.Optional(CONF_DEPTH, default=3): cv.int_range(min=1, max=8),
         cv.Optional(CONF_LETTERBOX_DETECTION, default=True): cv.boolean,
-        cv.Optional(CONF_SIGNAL_TIMEOUT, default="1s"): TIMEOUT,
+        cv.Optional(
+            CONF_SIGNAL_TIMEOUT, default="1000ms"
+        ): cv.positive_time_period_milliseconds,
         cv.Optional(CONF_LOG_FRAMES, default=False): cv.boolean,
-        cv.Optional(CONF_INNER_MIX, default=0.0): cv.All(cv.percentage, cv.Range(max=0.5)),
+        cv.Optional(CONF_INNER_MIX, default=0.0): cv.percentage,
         cv.Optional(CONF_INNER_DIM, default=0.0): cv.percentage,
     }
 )
 
 
-SyncBoxOutputSwitch = hdmi_syncbox_ns.class_(
-    "SyncBoxOutputSwitch", switch.Switch, cg.Component
-)
+SyncBoxOutputSwitch = hdmi_syncbox_ns.class_("SyncBoxOutputSwitch", switch.Switch, cg.Component)
 OUTPUT_SWITCH_SCHEMA = switch.switch_schema(
-    SyncBoxOutputSwitch,
-    block_inverted=True,
-    default_restore_mode="RESTORE_DEFAULT_ON",
+    SyncBoxOutputSwitch, block_inverted=True, default_restore_mode="RESTORE_DEFAULT_ON",
     entity_category="config",
 ).extend(cv.COMPONENT_SCHEMA)
 
 
-def _validate_settings(config):
-    video = config[CONF_VIDEO]
-    required = video[CONF_GRID_WIDTH] * video[CONF_GRID_HEIGHT] * 3
-    if video[CONF_ENABLED] and video[CONF_FRAME_SIZE] < required:
-        raise cv.Invalid(
-            f"frame_size must fit the stock RGB grid (at least {required} bytes)",
-            path=[CONF_VIDEO, CONF_FRAME_SIZE],
-        )
-    levels = config[CONF_AMBILIGHT]
-    if levels[CONF_BLACK_LEVEL] >= levels[CONF_WHITE_LEVEL]:
-        raise cv.Invalid(
-            "white_level must be greater than black_level",
-            path=[CONF_AMBILIGHT, CONF_WHITE_LEVEL],
-        )
-
+def _output_options(config):
     # Remove unavailable entities before ESPHome resolves IDs and automations.
-    rate = _render_rate(config)
+    rate = _render_rate(config[CONF_LAYOUT])
     if rate < MIN_DITHER_HZ:
         config.pop(CONF_DITHERING_SWITCH, None)
     if rate < MIN_INTERPOLATION_HZ:
@@ -227,35 +185,34 @@ def _validate_settings(config):
     return config
 
 
+def _network_sockets(config):
+    socket.consume_sockets(1, "hdmi_syncbox_raw_udp", socket.SocketType.UDP)(config)
+    return config
+
+
 CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(SyncBox),
-            cv.Optional(CONF_REFRESH_INTERVAL, default="1s"): cv.All(
-                cv.positive_time_period_milliseconds,
-                cv.Range(max=cv.TimePeriod(milliseconds=0x7FFFFFFF)),
-            ),
+            cv.Optional(
+                CONF_REFRESH_INTERVAL, default="1s"
+            ): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_AVERAGE_COLOR): text_sensor.text_sensor_schema(),
             cv.Optional(
                 CONF_ENABLE_PIN, default={CONF_NUMBER: "P24", CONF_INVERTED: True}
             ): pins.gpio_output_pin_schema,
             cv.Optional(CONF_LAYOUT, default={}): LAYOUT_SCHEMA,
             cv.Optional(CONF_COLOR_ORDER, default="BRG"): cv.one_of(*ORDERS, upper=True),
-            cv.Optional(CONF_RESET_TIME, default="300us"): cv.All(
-                cv.positive_time_period_microseconds,
-                cv.Range(
-                    min=cv.TimePeriod(microseconds=1),
-                    max=cv.TimePeriod(milliseconds=100),
-                ),
-            ),
+            cv.Optional(
+                CONF_RESET_TIME, default="300us"
+            ): cv.positive_time_period_microseconds,
             cv.Optional(CONF_VIDEO, default={}): VIDEO_SCHEMA,
-            cv.Optional(CONF_UDP_PORT, default=5568): cv.port,
-            cv.Optional(CONF_UDP_FROM, default="0.0.0.0"): cv.ipv4address,
-            cv.Optional(CONF_UDP_TIMEOUT, default="1s"): TIMEOUT,
+            cv.Optional("udp_port", default=5568): cv.port,
+            cv.Optional("udp_timeout", default="1s"): cv.positive_time_period_milliseconds,
             cv.Optional(CONF_AMBILIGHT, default={}): AMBILIGHT_SCHEMA,
             cv.Optional(CONF_DITHERING_SWITCH): OUTPUT_SWITCH_SCHEMA,
             cv.Optional(CONF_INTERPOLATION_SWITCH): OUTPUT_SWITCH_SCHEMA,
-            cv.Optional(CONF_SOURCE_TRANSITION, default="250ms"): cv.All(
+            cv.Optional("source_transition", default="250ms"): cv.All(
                 cv.positive_time_period_milliseconds, cv.Range(max=cv.TimePeriod(seconds=5))
             ),
             cv.Optional(CONF_INPUT_FPS): sensor.sensor_schema(
@@ -265,65 +222,25 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_HDMI_SIGNAL): binary_sensor.binary_sensor_schema(),
         }
     ).extend(cv.COMPONENT_SCHEMA),
-    cv.only_on([PLATFORM_BK72XX]),
-    libretiny.only_on_family(supported=FAMILY_BK7238),
-    _validate_settings,
-    socket.consume_sockets(1, "hdmi_syncbox_raw_udp", socket.SocketType.UDP),
+    cv.only_on(["bk72xx"]),
+    _output_options,
+    _network_sockets,
 )
-
-
-def _validate_hardware(config):
-    full = fv.full_config.get()
-    lights = full.get(CONF_LIGHT, [])
-    if sum(light[CONF_PLATFORM] == "hdmi_syncbox" for light in lights) != 1:
-        raise cv.Invalid("Configure exactly one light with platform: hdmi_syncbox")
-    for light in lights:
-        if light[CONF_PLATFORM] != "hdmi_syncbox" and any(
-            "hdmi_syncbox_video" in effect for effect in light.get(CONF_EFFECTS, [])
-        ):
-            raise cv.Invalid("The hdmi_syncbox_video effect belongs on the hdmi_syncbox light")
-
-    # Serial2.begin() configures both UART pins. The SPI slave claims all
-    # four bus pins only when HDMI capture is enabled. Check native GPIOs
-    # so identically numbered pins on an expander remain available.
-    reserved = {0: "strip UART2", 1: "strip UART2"}
-    if config[CONF_VIDEO][CONF_ENABLED]:
-        reserved.update(dict.fromkeys(range(14, 18), "HDMI SPI"))
-    for number, function in reserved.items():
-        if pins.PIN_SCHEMA_REGISTRY.get_count(PLATFORM_BK72XX, PLATFORM_BK72XX, number):
-            raise cv.Invalid(f"P{number} is reserved for the Sync Box {function}")
-
-    # The logger selects its peripheral directly, bypassing the pin registry.
-    logger = full.get(CONF_LOGGER, {})
-    if logger.get(CONF_BAUD_RATE):
-        uart = logger.get(CONF_HARDWARE_UART, "DEFAULT")
-        if uart == "DEFAULT":
-            framework = full[PLATFORM_BK72XX][CONF_FRAMEWORK]
-            options = framework.get(CONF_OPTIONS, {})
-            port = options.get("LT_UART_DEFAULT_PORT", framework.get(CONF_UART_PORT, 2))
-            uart = f"UART{options.get('LT_UART_DEFAULT_SERIAL', port)}"
-        if uart == "UART2":
-            raise cv.Invalid("The strip uses UART2. Set logger.hardware_uart to UART1 or baud_rate to 0")
-    return config
-
-
-FINAL_VALIDATE_SCHEMA = _validate_hardware
 
 
 async def to_code(config):
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
-    cg.add(var.set_udp_port(config[CONF_UDP_PORT]))
-    cg.add(var.set_udp_from(int(config[CONF_UDP_FROM])))
-    cg.add(var.set_udp_timeout(config[CONF_UDP_TIMEOUT]))
-    rate = _render_rate(config)
+    cg.add(var.set_udp_port(config["udp_port"]))
+    cg.add(var.set_udp_timeout(config["udp_timeout"]))
+    rate = _render_rate(config[CONF_LAYOUT])
     cg.add(var.set_output_limits(rate, rate >= MIN_DITHER_HZ, rate >= MIN_INTERPOLATION_HZ))
     for key in (CONF_INTERPOLATION_SWITCH, CONF_DITHERING_SWITCH):
         if key in config:
             control = await switch.new_switch(config[key])
             await cg.register_component(control, config[key])
             cg.add(control.set_output(var, key == CONF_DITHERING_SWITCH))
-    cg.add(var.set_source_transition(config[CONF_SOURCE_TRANSITION]))
+    cg.add(var.set_source_transition(config["source_transition"]))
 
     pin = await cg.gpio_pin_expression(config[CONF_ENABLE_PIN])
     cg.add(var.set_enable_pin(pin))

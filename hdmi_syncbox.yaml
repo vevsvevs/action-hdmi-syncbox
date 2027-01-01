@@ -5,10 +5,6 @@ substitutions:
   name: hdmi-syncbox
   friendly_name: HDMI Sync Box
 
-  # UDP RAW input
-  udp_port: "5568"
-  udp_from: "0.0.0.0"  # Any sender, or the IPv4 address of your video source.
-
   # Ambilight processing
   ambilight_smoothing_ms: "45"  # Initial value of the HA slider (0 disables smoothing).
   ambilight_gamma: "1.3"
@@ -29,7 +25,7 @@ esphome:
   min_version: 2026.11.0
   project:
     name: vevsvevs.action_hdmi_syncbox
-    version: "1.2.0"
+    version: "1.0.0"
   loop_interval: 2ms
 
 bk72xx:
@@ -37,7 +33,6 @@ bk72xx:
   framework:
     version: recommended
     loglevel: warn
-    uart_port: 1  # Keep LibreTiny diagnostics off the strip UART.
 
 external_components:
   - source:
@@ -68,15 +63,10 @@ api:
 
 ota:
   - platform: esphome
-    encryption: {}  # Require the API key for native OTA.
 
 web_server:
   port: 80
   version: 3
-  auth:
-    type: digest
-    username: admin
-    password: !secret syncbox_web_password
   local: true
   log: false
   ota: false
@@ -105,9 +95,11 @@ web_server:
 
 hdmi_syncbox:
   id: box
+  enable_pin:
+    number: P24
+    inverted: true          # Physical low enables the strip.
   color_order: ${strip_color_order}
-  udp_port: ${udp_port}
-  udp_from: ${udp_from}
+  udp_port: 5568
   udp_timeout: 1s
   # Interpolation requires 120 Hz, dithering 300 Hz. Smoothing is always available.
   interpolation_switch:
@@ -120,6 +112,7 @@ hdmi_syncbox:
     web_server:
       sorting_group_id: grp_ambilight
       sorting_weight: 60
+  source_transition: 250ms
   layout:
     left: ${strip_leds_left}
     top: ${strip_leds_top}
@@ -135,11 +128,30 @@ hdmi_syncbox:
     web_server:
       sorting_group_id: grp_status
       sorting_weight: 60
-  # The default strip enable pin is P24 (active low).
-  # Stock ESP32 sends 16x16 RGB. SBG2 supplies its own dimensions.
-  # Restored number and switch values below set the picture controls at boot.
   video:
+    enabled: true
+    spi_mode: 0
+    # Headerless input defaults. SBG2 supplies its own dimensions.
+    frame_size: 768
+    grid_width: 16
+    grid_height: 16
+    pixel_order: RGB
+    depth: 2                # Number of grid cells sampled inward from the edge.
+    inner_mix: 25%          # Light borrowed from the center of the image.
+    letterbox_detection: true
     signal_timeout: 3s
+    log_frames: false
+  ambilight:
+    smoothing_ms: ${ambilight_smoothing_ms}
+    saturation: 1.5
+    brightness: 100%
+    black_level: 0
+    white_level: 255
+    white_balance:
+      red: 1.0
+      green: 1.0
+      blue: 0.85
+    gamma_correct: ${ambilight_gamma}
   input_fps:
     name: "Input FPS"
     entity_category: diagnostic
@@ -224,8 +236,6 @@ light:
           lambda: |-
             static float phase = 0.0f;
             phase += 0.025f;
-            if (phase >= 6.2831853f)
-              phase -= 6.2831853f;
             float level = 0.15f + 0.85f * (0.5f + 0.5f * sinf(phase));
             Color c = current_color;
             it.all() = Color((uint8_t) (c.r * level), (uint8_t) (c.g * level), (uint8_t) (c.b * level));
@@ -236,7 +246,7 @@ light:
             static uint8_t pos = 0;
             pos++;
             for (int i = 0; i < it.size(); i++) {
-              uint8_t v = (uint8_t) (128 + 127 * sinf((i * 24 + pos * 6) * (6.2831853f / 256.0f)));
+              uint8_t v = (uint8_t) (128 + 127 * sinf((i * 24 + pos * 6) * 0.0245f));
               Color c = current_color;
               it[i] = Color((uint8_t) (c.r * v / 255), (uint8_t) (c.g * v / 255), (uint8_t) (c.b * v / 255));
             }
@@ -336,7 +346,7 @@ number:
     initial_value: 0.85
     min_value: 0.5
     max_value: 1.5
-    step: 0.01
+    step: 0.02
     on_value:
       - lambda: id(box).set_wb_channel(2, x);
   - platform: template
@@ -492,7 +502,7 @@ number:
     step: 1
     unit_of_measurement: "%"
     on_value:
-      - lambda: id(box).set_color_mix(0, 1, x / 100.0f);
+      - lambda: id(box).set_color_mix(1, 0, x / 100.0f);
   - platform: template
     name: "Color: mix B into R"
     entity_category: config
@@ -508,7 +518,7 @@ number:
     step: 1
     unit_of_measurement: "%"
     on_value:
-      - lambda: id(box).set_color_mix(0, 2, x / 100.0f);
+      - lambda: id(box).set_color_mix(2, 0, x / 100.0f);
   - platform: template
     name: "Color: mix R into G"
     entity_category: config
@@ -524,7 +534,7 @@ number:
     step: 1
     unit_of_measurement: "%"
     on_value:
-      - lambda: id(box).set_color_mix(1, 0, x / 100.0f);
+      - lambda: id(box).set_color_mix(0, 1, x / 100.0f);
   - platform: template
     name: "Color: mix B into G"
     entity_category: config
@@ -540,7 +550,7 @@ number:
     step: 1
     unit_of_measurement: "%"
     on_value:
-      - lambda: id(box).set_color_mix(1, 2, x / 100.0f);
+      - lambda: id(box).set_color_mix(2, 1, x / 100.0f);
   - platform: template
     name: "Color: mix R into B"
     entity_category: config
@@ -556,7 +566,7 @@ number:
     step: 1
     unit_of_measurement: "%"
     on_value:
-      - lambda: id(box).set_color_mix(2, 0, x / 100.0f);
+      - lambda: id(box).set_color_mix(0, 2, x / 100.0f);
   - platform: template
     name: "Color: mix G into B"
     entity_category: config
@@ -572,7 +582,7 @@ number:
     step: 1
     unit_of_measurement: "%"
     on_value:
-      - lambda: id(box).set_color_mix(2, 1, x / 100.0f);
+      - lambda: id(box).set_color_mix(1, 2, x / 100.0f);
   # This is a multiplier for the shared gamma on the B channel.
   - platform: template
     name: "Color: gamma B"
@@ -674,8 +684,6 @@ binary_sensor:
         input: true
         pullup: true
       inverted: true
-    filters:
-      - delayed_on_off: 25ms
     on_multi_click:
       - timing:
           - ON for at most 1s
@@ -691,7 +699,12 @@ binary_sensor:
 button:
   - platform: factory_reset
     id: do_factory_reset
-    internal: true
+    name: "Reset (incl. Wi-Fi)"
+    disabled_by_default: true
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 100
+    entity_category: diagnostic
   - platform: restart
     name: "Restart"
     web_server:
