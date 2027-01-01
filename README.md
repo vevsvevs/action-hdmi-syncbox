@@ -70,6 +70,8 @@ If the backlight stays in standby, check **Ambilight source** and **HDMI signal*
 
 **Input FPS** and **Average color** are disabled by default in Home Assistant. If the backlight occasionally lags despite a stable average FPS, check the sender’s Wi-Fi band and access point. Short gaps between packets can be hard to spot in an average.
 
+After three consecutive DMA faults, the CPU temporarily feeds UART2. The render task and clock keep running with the same smoothing and dithering state, at higher CPU cost. The next frame due after one second tries DMA again. Failed probes increase the delay to 2, 4, 8, 16 and then 30 seconds. The first confirmed transfer restores normal operation and logs `Strip DMA recovered`. Retries never turn on an idle strip or take over a channel that was busy at startup.
+
 Run `sh tests/run.sh` from the project root with a C++17 compiler to test input selection, capture validation, calibration, interpolation, smoothing, dithering and output faults. With ESPHome and `secrets.yaml` available, run `sh tests/test_config.sh` for the sender filter and pin conflicts. Verify actual strip timing and signal quality on the box.
 
 ## Credits and license

@@ -6,16 +6,29 @@ namespace esphome::hdmi_syncbox {
 
 class StripDmaHealth {
  public:
-  // Count a lost interrupt even when the UART received the full frame.
-  bool should_disable(bool notified, bool complete) {
-    if (notified && complete)
-      this->misses_ = 0;
+  bool paused() const { return this->delay_ms_ != 0; }
+  bool due(uint32_t now) const { return now - this->last_failure_ms_ >= this->delay_ms_; }
+
+  // Three misses pause DMA. A failed probe extends the pause immediately.
+  // Subtraction is unsigned so a retry can cross the millis() rollover.
+  void failure(uint32_t now) {
+    if (!this->paused() && ++this->misses_ < 3)
+      return;
+    this->last_failure_ms_ = now;
+    if (!this->paused())
+      this->delay_ms_ = 1000;
     else
-      ++this->misses_;
-    return this->misses_ >= 3;
+      this->delay_ms_ = this->delay_ms_ >= 15000 ? 30000 : this->delay_ms_ * 2;
+  }
+
+  void success() {
+    this->misses_ = 0;
+    this->delay_ms_ = 0;
   }
 
  private:
+  uint32_t last_failure_ms_{0};
+  uint16_t delay_ms_{0};
   uint8_t misses_{0};
 };
 

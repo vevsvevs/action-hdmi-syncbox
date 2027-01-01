@@ -1,17 +1,38 @@
 #include "../components/hdmi_syncbox/strip_timing.h"
 
 #include <cassert>
+#include <initializer_list>
 
 using namespace esphome::hdmi_syncbox;
 
 int main() {
   StripDmaHealth dma;
-  assert(!dma.should_disable(false, true));   // Late completion interrupt
-  assert(!dma.should_disable(false, false));  // Aborted transfer
-  assert(!dma.should_disable(true, true));    // Good frame clears the streak
-  assert(!dma.should_disable(true, false));   // A stray notification is insufficient
-  assert(!dma.should_disable(false, false));
-  assert(dma.should_disable(false, true));
+  assert(!dma.paused() && dma.due(0));
+  dma.failure(1);
+  dma.failure(2);
+  assert(!dma.paused());
+  dma.success();  // A good transfer clears the streak.
+  dma.failure(3);
+  dma.failure(4);
+  assert(!dma.paused());
+  uint32_t now = UINT32_MAX - 100U;
+  dma.failure(now);
+  for (uint32_t delay : {1000U, 2000U, 4000U, 8000U, 16000U, 30000U, 30000U}) {
+    assert(dma.paused());
+    assert(!dma.due(now + delay - 1));
+    now += delay;
+    assert(dma.due(now));
+    dma.failure(now);  // One failed probe starts the next delay.
+  }
+  now += 60000;  // A paused idle strip can wait longer than the deadline.
+  assert(dma.due(now));
+  dma.success();
+  assert(!dma.paused() && dma.due(now));
+  dma.failure(now);
+  dma.failure(now);
+  assert(!dma.paused());
+  dma.failure(now);
+  assert(dma.paused() && !dma.due(now + 999) && dma.due(now + 1000));
 
   static_assert(strip_wait_ticks(1250, 2000) == 2);
   static_assert(strip_wait_ticks(2000, 2000) == 2);

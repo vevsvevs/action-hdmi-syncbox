@@ -6,7 +6,7 @@
 - Listen for UDP only with Ambilight selected, the light requested on and Wi-Fi connected. Bound socket work per loop, reopen after errors and discard stale timing on disconnect without extending the stream timeout.
 - Rebuild only affected color curves, reuse identical curves and apply calibration to the last active UDP frame. Rebase scene detection after a calibration or HDMI crop change.
 - Reset fractional errors on source changes. Keep steady manual and standby light free of temporal dithering. Compute optional frame diagnostics only when logging.
-- Recover from isolated DMA faults, fall back to CPU output after three consecutive failures and keep rendering when timer interrupts stop.
+- Keep the render clock running through isolated timer and DMA faults. After three consecutive DMA failures, feed UART from the CPU temporarily and retry DMA on real frames with a delay of 1 to 30 seconds.
 - Validate UART and SPI reservations and add configuration, calibration, timing and transport regression tests.
 
 ## 1.1.0 — 2027-01-01

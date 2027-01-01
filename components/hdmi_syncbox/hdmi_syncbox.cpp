@@ -116,7 +116,7 @@ static bool wait_strip_uart(uint32_t flag) {
 static constexpr uint32_t STRIP_TIMER_CHANNEL = BKTIMER1;
 static volatile uint32_t strip_timer_ticks = 0;
 #if CFG_GENERAL_DMA
-// Only the active DMA worker needs ticks. CPU fallback runs in the main loop.
+// A temporary DMA pause must not stop the output clock or reset the renderer.
 static TaskHandle_t volatile strip_timer_worker = nullptr;
 #endif
 
@@ -225,7 +225,7 @@ void SyncBox::dump_config() {
            this->total_segments(), this->render_rate_hz_, YESNO(this->dithering_available_),
            YESNO(this->interpolation_available_));
   ESP_LOGCONFIG(TAG, "  Smoothing %.0f ms", this->smoothing_ms_);
-  ESP_LOGCONFIG(TAG, "  Strip transport: %s", this->strip_dma_ready_ ? "UART2 DMA" : "UART2 CPU");
+  ESP_LOGCONFIG(TAG, "  Strip transport: %s", this->strip_dma_configured_ ? "UART2 DMA" : "UART2 CPU");
   LOG_PIN("  Enable pin: ", this->enable_pin_);
   ESP_LOGCONFIG(TAG,
                 "  Strip refresh every %u ms\n"
@@ -404,7 +404,7 @@ void SyncBox::start_strip_timer_(uint32_t period_us) {
   }
   this->strip_timer_running_ = true;
 #if CFG_GENERAL_DMA
-  this->strip_worker_enabled_ = strip_worker_task != nullptr && this->strip_dma_ready_;
+  this->strip_worker_enabled_ = strip_worker_task != nullptr && this->strip_dma_configured_;
   strip_timer_worker = this->strip_worker_enabled_ ? strip_worker_task : nullptr;
 #endif
 #else
@@ -432,7 +432,7 @@ bool SyncBox::update_strip_clock_() {
                       (this->uses_output_dithering() || smooth ||
                        (this->interpolation_ && this->input_frame_period_() != 0));
   const uint32_t period = active ? (1000000U + this->render_rate_hz_ / 2) / this->render_rate_hz_ : 0;
-  if (period == this->strip_output_period_us_ && (!this->strip_worker_enabled_ || this->strip_dma_ready_))
+  if (period == this->strip_output_period_us_)
     return false;
 
   this->stop_strip_timer_();
@@ -591,7 +591,7 @@ void SyncBox::setup_strip_dma_() {
   channel.channel = STRIP_DMA_CHANNEL;
   gdma_ctrl(CMD_GDMA_CFG_WORK_MODE, &channel);
   gdma_ctrl(CMD_GDMA_CFG_SRCADDR_LOOP, &channel);
-  this->strip_dma_ready_ = true;
+  this->strip_dma_configured_ = true;
 #if !CFG_SUPPORT_BLE
   const size_t strip_channels = this->total_segments() * 3U;
   this->tx_buf_.reserve(strip_channels * 8U);
@@ -608,16 +608,35 @@ void SyncBox::setup_strip_dma_() {
 #endif
 }
 
-bool SyncBox::write_strip_dma_(const uint8_t *frame, size_t bytes) {
+SyncBox::DmaResult SyncBox::write_strip_dma_(const uint8_t *frame, size_t bytes) {
 #if defined(USE_LIBRETINY_VARIANT_BK7238) && CFG_GENERAL_DMA
-  if (!this->strip_dma_ready_)
-    return false;
+  // Only retry our own channel. Never claim one that was busy at setup.
+  if (!this->strip_dma_configured_)
+    return DmaResult::SKIPPED;
+  const bool probe = this->strip_dma_health_.paused();
+  if (probe) {
+    const uint32_t now = millis();
+    if (!this->strip_dma_health_.due(now))
+      return DmaResult::SKIPPED;
+    // A different peripheral might have claimed an idle channel.
+    if ((REG_READ(GENER_DMA4_REG20_CONF) & GDMA_X_DMA_EN) != 0 ||
+        REG_READ(GENER_DMA4_REG21_DST_START_ADDR) != UART2_FIFO_PORT_REG) {
+      const InterruptLock lock;
+      this->strip_dma_health_.failure(now);
+      return DmaResult::SKIPPED;
+    }
+  }
 
   GDMA_CFG_ST channel{};
   channel.channel = STRIP_DMA_CHANNEL;
   // Clear a late interrupt before draining any token left by its handler.
   gdma_ctrl(CMD_GDMA_CLR_FIN_INT_STATUS, &channel);
   xSemaphoreTake(strip_dma_done, 0);
+  if (probe) {
+    // Reuse the existing callback, task and buffer for one real frame.
+    channel.param = 1;
+    gdma_ctrl(CMD_GDMA_CFG_FIN_INT_ENABLE, &channel);
+  }
   channel.param = reinterpret_cast<uintptr_t>(frame);
   gdma_ctrl(CMD_GDMA_SET_SRC_START_ADDR, &channel);
   channel.param = bytes;
@@ -633,23 +652,24 @@ bool SyncBox::write_strip_dma_(const uint8_t *frame, size_t bytes) {
   // A single-shot channel stops automatically when all bytes have transferred.
   // Never reuse the buffer while an incomplete transfer is still enabled.
   const bool transferred = (REG_READ(GENER_DMA4_REG20_CONF) & GDMA_X_DMA_EN) == 0;
-  const bool disable = this->strip_dma_health_.should_disable(notified, transferred);
-  if (notified && transferred)
-    return true;
+  if (notified && transferred) {
+    this->strip_dma_health_.success();
+    return DmaResult::COMPLETE;
+  }
 
   channel.param = 0;
   gdma_ctrl(CMD_GDMA_SET_DMA_ENABLE, &channel);
-  if (disable) {
+  this->strip_dma_health_.failure(millis());
+  if (this->strip_dma_health_.paused())
     gdma_ctrl(CMD_GDMA_CFG_FIN_INT_ENABLE, &channel);
-    this->strip_dma_ready_ = false;
-    this->strip_dma_fallback_ = true;
-  }
   gdma_ctrl(CMD_GDMA_CLR_FIN_INT_STATUS, &channel);
-  return transferred;
+  // A missed interrupt counts as a fault even if all bytes reached UART.
+  // Resending that complete frame would add a needless second latch.
+  return transferred ? DmaResult::COMPLETE : DmaResult::PARTIAL;
 #else
   (void) frame;
   (void) bytes;
-  return false;
+  return DmaResult::SKIPPED;
 #endif
 }
 
@@ -779,19 +799,23 @@ void SyncBox::strip_worker_loop_() {
 }
 
 void SyncBox::consume_strip_output_() {
-  bool fallback, pending;
+  bool paused, pending;
   {
     const InterruptLock lock;
-    fallback = this->strip_dma_fallback_;
-    this->strip_dma_fallback_ = false;
+    paused = this->strip_dma_health_.paused();
     pending = this->strip_colors_pending_;
     if (pending) {
       this->strip_sent_colors_.swap(this->strip_report_colors_);
       this->strip_colors_pending_ = false;
     }
   }
-  if (fallback)
-    ESP_LOGW(TAG, "Three consecutive strip DMA failures, using CPU transmission");
+  if (paused != this->strip_dma_pause_reported_) {
+    this->strip_dma_pause_reported_ = paused;
+    if (paused)
+      ESP_LOGW(TAG, "Three consecutive strip DMA failures, using CPU until DMA recovers");
+    else
+      ESP_LOGI(TAG, "Strip DMA recovered");
+  }
   if (pending)
     this->update_average_(this->strip_report_colors_.data(), this->strip_report_colors_.size() / 3U, true);
 }
@@ -817,9 +841,9 @@ bool SyncBox::write_strip_frame_(const uint8_t *rgb, size_t channels) {
   if (since < static_cast<int32_t>(this->reset_us_))
     delayMicroseconds(this->reset_us_ - std::max<int32_t>(since, 0) + 1U);
 
-  const bool attempted_dma = this->strip_dma_ready_;
-  if (!this->write_strip_dma_(this->tx_buf_.data(), this->tx_buf_.size())) {
-    if (attempted_dma) {
+  const auto dma = this->write_strip_dma_(this->tx_buf_.data(), this->tx_buf_.size());
+  if (dma != DmaResult::COMPLETE) {
+    if (dma == DmaResult::PARTIAL) {
       // Latch the partial DMA transfer before retrying the complete frame.
       if (!wait_strip_uart(UART_TX_FIFO_EMPTY_BIT)) {
         this->uart_ready_ = false;

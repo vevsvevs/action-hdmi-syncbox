@@ -209,7 +209,8 @@ class SyncBox : public Component {
   void consume_strip_output_();
   void encode_strip_frame_(const uint8_t *rgb, size_t channels, std::vector<uint8_t> &frame) const;
   void setup_strip_dma_();
-  bool write_strip_dma_(const uint8_t *frame, size_t bytes);
+  enum class DmaResult : uint8_t { SKIPPED, COMPLETE, PARTIAL };
+  DmaResult write_strip_dma_(const uint8_t *frame, size_t bytes);
   bool write_strip_frame_(const uint8_t *rgb, size_t channels);
   void strip_worker_loop_();
   void cancel_strip_queue_();
@@ -229,9 +230,9 @@ class SyncBox : public Component {
   volatile uint32_t last_tx_ms_{0};
   uint32_t refresh_interval_ms_{1000};  // Zero disables periodic refresh.
   volatile bool uart_ready_{false};
-  volatile bool strip_dma_ready_{false};
+  bool strip_dma_configured_{false};
   StripDmaHealth strip_dma_health_;
-  bool strip_dma_fallback_{false};
+  bool strip_dma_pause_reported_{false};
   bool strip_worker_enabled_{false};
   bool strip_frame_pending_{false};
   bool strip_frame_force_{false};
