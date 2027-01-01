@@ -338,7 +338,7 @@ bool SyncBox::poll_raw_(uint32_t now) {
       }
       break;
     }
-    if (!accept_packet(size, this->video_levels_.size(), ntohl(peer.sin_addr.s_addr), this->raw_sender_))
+    if (!accept_packet(size, this->video_levels_.size(), convert_big_endian(peer.sin_addr.s_addr), this->raw_sender_))
       continue;
 
     this->raw_packet_.swap(this->raw_rgb_);
