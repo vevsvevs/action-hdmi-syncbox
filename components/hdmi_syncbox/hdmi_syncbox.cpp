@@ -258,7 +258,7 @@ bool SyncBox::uses_output_dithering() const {
 }
 
 const char *SyncBox::get_source() const {
-  if (this->light_ == nullptr || !this->light_->is_on())
+  if (!this->uart_ready_ || this->light_ == nullptr || !this->light_->is_on())
     return "Off";
   if (this->mode_ != MODE_VIDEO)
     return this->light_->is_effect_active() ? "Effect" : "Light";
@@ -292,7 +292,7 @@ bool SyncBox::poll_raw_(uint32_t now) {
   if (accept) {
     if (this->raw_activity_.expire(now, this->raw_timeout_ms_))
       this->udp_cadence_ = {};
-  } else {
+  } else if (this->raw_activity_.has_packet()) {
     this->raw_activity_.reset();
     this->udp_cadence_ = {};
   }
@@ -313,13 +313,18 @@ bool SyncBox::poll_raw_(uint32_t now) {
   }
   if (received != 0)
     this->udp_cadence_.observe_udp(strip_wire_micros(), received);
-  return received != 0;
+  return received != 0 && this->raw_activity_.active();
 }
 
-bool SyncBox::update_source_() {
+bool SyncBox::update_source_(uint32_t now) {
   const auto next = select_ambilight_source(this->mode_ == MODE_VIDEO, this->signal_ && this->hdmi_target_ready_,
-                                             this->raw_activity_.active());
+                                            this->raw_activity_.active());
   if (next == this->source_)
+    return false;
+  // After UDP expires, the SPI task needs one fresh frame. Hold the last
+  // output briefly instead of flashing the standby color between streams.
+  if (this->source_ == AmbilightSource::UDP && this->mode_ == MODE_VIDEO &&
+      next == AmbilightSource::MANUAL && this->hdmi_activity_.recently_confirmed(now))
     return false;
 
   this->source_ = next;
@@ -808,6 +813,7 @@ void SyncBox::transmit(const uint8_t *rgb, size_t num_leds, bool light_on) {
 void SyncBox::loop() {
   if (!this->uart_ready_) {
     this->stop_strip_timer_();
+    this->skip_hdmi_ = true;
     this->set_enable(false);
     ESP_LOGE(TAG, "UART2 stalled, strip powered down. Restart the box to retry");
     this->mark_failed();
@@ -854,7 +860,7 @@ void SyncBox::loop() {
     this->signal_sensor_->publish_state(sig);
 #endif
 #endif
-  const bool source_changed = this->update_source_();
+  const bool source_changed = this->update_source_(now);
   const bool clock_changed = this->update_strip_clock_();
   if (this->source_ == AmbilightSource::MANUAL) {
     this->render_output_(clock_changed);
@@ -933,11 +939,11 @@ void SyncBox::loop() {
 void SyncBox::rebuild_lut_() {
   const float span = (float) (this->level_white_ - this->level_black_);
   for (int c = 0; c < 3; c++) {
+    const float gm = this->video_gamma_ * this->gamma_ch_[c];
     for (int i = 0; i < 256; i++) {
       float v = ((float) i - this->level_black_) / (span > 0 ? span : 1.0f);
       v = clamp(v, 0.0f, 1.0f) * this->wb_[c];
       v = clamp(v, 0.0f, 1.0f);
-      const float gm = this->video_gamma_ * this->gamma_ch_[c];
       if (gm != 1.0f)
         v = powf(v, gm);
       this->lut_[c][i] = (uint8_t) (v * 255.0f + 0.5f);
@@ -1288,7 +1294,8 @@ void SyncBox::log_sections_line_() {
     for (size_t i = start; i < std::min(start + BATCH, this->seq_.size()); ++i) {
       const auto &zone = this->seq_[i];
       const Color c = this->section_color_(i);
-      pos += snprintf(buf + pos, sizeof(buf) - pos, "%c%02u:%02X%02X%02X ", SIDES[zone.side], zone.index, c.r, c.g, c.b);
+      pos += snprintf(buf + pos, sizeof(buf) - pos, "%c%02u:%02X%02X%02X ", SIDES[zone.side], zone.index,
+                      c.r, c.g, c.b);
     }
     ESP_LOGI(TAG, "Zones %u+: %s", (unsigned) start, buf);
   }
@@ -1334,11 +1341,12 @@ bool SyncBox::inner_range_(uint8_t side, uint8_t &xa, uint8_t &xb, uint8_t &ya, 
 void SyncBoxLight::setup() {
   if (this->num_leds_ == 0 && this->parent_ != nullptr)
     this->num_leds_ = this->parent_->total_segments();
-  if (this->num_leds_ == 0)
-    this->num_leds_ = 28;
   RAMAllocator<uint8_t> allocator;
-  if (!this->strip_colors_.allocate(allocator, this->num_leds_)) {
-    ESP_LOGE(TAG, "Out of memory for the strip buffer");
+  if (this->num_leds_ == 0 || !this->strip_colors_.allocate(allocator, this->num_leds_)) {
+    ESP_LOGE(TAG, "Could not allocate the strip buffer");
+    this->num_leds_ = 0;
+    if (this->parent_ != nullptr)
+      this->parent_->set_light(nullptr);
     this->mark_failed();
     return;
   }
@@ -1400,6 +1408,8 @@ void SyncBoxLight::on_light_remote_values_update() {
 }
 
 void SyncBoxLight::update_state(light::LightState *state) {
+  if (this->strip_colors_.color_data == nullptr)
+    return;
   this->manual_dirty_ = true;
   AddressableLight::update_state(state);
   this->update_transition_default();

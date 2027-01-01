@@ -33,6 +33,7 @@ class UdpActivity {
 
   void reset() { *this = {}; }
   bool active() const { return this->active_; }
+  bool has_packet() const { return this->candidate_; }
 
  private:
   uint32_t last_packet_{0};
@@ -44,6 +45,10 @@ class UdpActivity {
 // stray captures cannot keep the last image marked as live indefinitely.
 class HdmiActivity {
  public:
+  bool recently_confirmed(uint32_t now) const {
+    return this->active_ && now - this->last_confirmed_ < MAX_FRAME_GAP_MS;
+  }
+
   bool update(uint32_t now, bool received, uint32_t timeout_ms) {
     // Expire before counting a new frame, even when the main loop was delayed.
     if (this->active_ && now - this->last_confirmed_ >= timeout_ms)

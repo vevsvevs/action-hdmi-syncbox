@@ -14,6 +14,10 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        esphome: ["2026.11.0", "2026.12.3"]
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -25,5 +29,8 @@ jobs:
       - name: Compile for BK7238 with temporary credentials
         run: |
           key=$(openssl rand -base64 32)
-          sed "s|replace-with-a-base64-encoded-32-byte-key|$key|" secrets.yaml.example > secrets.yaml
-          docker run --rm -v "$PWD:/config" ghcr.io/esphome/esphome:2026.12.3 compile hdmi_syncbox.yaml
+          sed -e "s|replace-with-a-base64-encoded-32-byte-key|$key|" \
+              -e "s/^syncbox_fallback_password:.*/syncbox_fallback_password: $(openssl rand -hex 16)/" \
+              -e "s/^syncbox_web_password:.*/syncbox_web_password: $(openssl rand -hex 16)/" \
+              secrets.yaml.example > secrets.yaml
+          docker run --rm -v "$PWD:/config" ghcr.io/esphome/esphome:${{ matrix.esphome }} compile hdmi_syncbox.yaml

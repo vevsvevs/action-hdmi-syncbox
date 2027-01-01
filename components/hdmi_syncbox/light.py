@@ -4,7 +4,7 @@ import esphome.config_validation as cv
 import esphome.final_validate as fv
 from esphome.const import CONF_MAX_REFRESH_RATE, CONF_NUM_LEDS, CONF_OUTPUT_ID
 
-from . import CONF_LAYOUT, CONF_HDMI_SYNCBOX_ID, SyncBox, hdmi_syncbox_ns, zone_count
+from . import CONF_HDMI_SYNCBOX_ID, CONF_LAYOUT, SyncBox, hdmi_syncbox_ns, zone_count
 
 DEPENDENCIES = ["hdmi_syncbox"]
 

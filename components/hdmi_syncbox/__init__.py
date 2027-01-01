@@ -1,5 +1,7 @@
 """Eurodomest / LSC HDMI Sync Box (2. gen, T1-U / BK7238) - ESPHome component."""
 
+from math import ceil
+
 from esphome import pins
 import esphome.codegen as cg
 from esphome.components import binary_sensor, libretiny, sensor, socket, switch, text_sensor
@@ -94,8 +96,12 @@ def zone_count(layout):
     return sum(layout[side] for side in (CONF_LEFT, CONF_TOP, CONF_RIGHT, CONF_BOTTOM))
 
 
-def _render_rate(layout):
-    return min(MAX_RENDER_HZ, ZONE_UPDATES_PER_SECOND // zone_count(layout))
+def _render_rate(config):
+    zones = zone_count(config[CONF_LAYOUT])
+    # Each RGB bit is an 8-bit UART symbol (6N1) at 6.5 Mbaud.
+    wire_us = ceil(zones * 24 * 8 / 6.5)
+    period_us = wire_us + config[CONF_RESET_TIME].total_microseconds + 3
+    return min(MAX_RENDER_HZ, ZONE_UPDATES_PER_SECOND // zones, 1_000_000 // period_us)
 
 
 def _validate_layout(value):
@@ -175,9 +181,13 @@ VIDEO_SCHEMA = cv.Schema(
 )
 
 
-SyncBoxOutputSwitch = hdmi_syncbox_ns.class_("SyncBoxOutputSwitch", switch.Switch, cg.Component)
+SyncBoxOutputSwitch = hdmi_syncbox_ns.class_(
+    "SyncBoxOutputSwitch", switch.Switch, cg.Component
+)
 OUTPUT_SWITCH_SCHEMA = switch.switch_schema(
-    SyncBoxOutputSwitch, block_inverted=True, default_restore_mode="RESTORE_DEFAULT_ON",
+    SyncBoxOutputSwitch,
+    block_inverted=True,
+    default_restore_mode="RESTORE_DEFAULT_ON",
     entity_category="config",
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -198,7 +208,7 @@ def _validate_settings(config):
         )
 
     # Remove unavailable entities before ESPHome resolves IDs and automations.
-    rate = _render_rate(config[CONF_LAYOUT])
+    rate = _render_rate(config)
     if rate < MIN_DITHER_HZ:
         config.pop(CONF_DITHERING_SWITCH, None)
     if rate < MIN_INTERPOLATION_HZ:
@@ -210,9 +220,7 @@ CONFIG_SCHEMA = cv.All(
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(SyncBox),
-            cv.Optional(
-                CONF_REFRESH_INTERVAL, default="1s"
-            ): cv.All(
+            cv.Optional(CONF_REFRESH_INTERVAL, default="1s"): cv.All(
                 cv.positive_time_period_milliseconds,
                 cv.Range(max=cv.TimePeriod(milliseconds=0x7FFFFFFF)),
             ),
@@ -222,11 +230,12 @@ CONFIG_SCHEMA = cv.All(
             ): pins.gpio_output_pin_schema,
             cv.Optional(CONF_LAYOUT, default={}): LAYOUT_SCHEMA,
             cv.Optional(CONF_COLOR_ORDER, default="BRG"): cv.one_of(*ORDERS, upper=True),
-            cv.Optional(
-                CONF_RESET_TIME, default="300us"
-            ): cv.All(
+            cv.Optional(CONF_RESET_TIME, default="300us"): cv.All(
                 cv.positive_time_period_microseconds,
-                cv.Range(min=cv.TimePeriod(microseconds=1), max=cv.TimePeriod(milliseconds=100)),
+                cv.Range(
+                    min=cv.TimePeriod(microseconds=1),
+                    max=cv.TimePeriod(milliseconds=100),
+                ),
             ),
             cv.Optional(CONF_VIDEO, default={}): VIDEO_SCHEMA,
             cv.Optional(CONF_UDP_PORT, default=5568): cv.port,
@@ -256,7 +265,7 @@ async def to_code(config):
     await cg.register_component(var, config)
     cg.add(var.set_udp_port(config[CONF_UDP_PORT]))
     cg.add(var.set_udp_timeout(config[CONF_UDP_TIMEOUT]))
-    rate = _render_rate(config[CONF_LAYOUT])
+    rate = _render_rate(config)
     cg.add(var.set_output_limits(rate, rate >= MIN_DITHER_HZ, rate >= MIN_INTERPOLATION_HZ))
     for key in (CONF_INTERPOLATION_SWITCH, CONF_DITHERING_SWITCH):
         if key in config:

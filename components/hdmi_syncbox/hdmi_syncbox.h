@@ -221,7 +221,7 @@ class SyncBox : public Component {
   Color section_color_(size_t index) const;
   void open_raw_socket_(uint32_t now);
   bool poll_raw_(uint32_t now);
-  bool update_source_();
+  bool update_source_(uint32_t now);
   void prepare_udp_frame_();
   void publish_video_target_(bool source_changed);
   uint32_t input_frame_period_() const;

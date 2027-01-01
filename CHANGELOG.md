@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.0 — 2027-01-01
+
+- **Upgrade** — add `syncbox_web_password` to `secrets.yaml`, keep the existing API key and sign in to the web interface as `admin`. Native OTA now requires encryption with that key. Factory reset requires holding the physical button for 10 seconds.
+- Correct the six channel-mixing controls. Swap values within each R/G, R/B and G/B pair to reproduce a custom 1.0.0 calibration.
+- Check SBG2 integrity even during UDP playback. Reset sampling after signal loss, keep samples inside the cropped image and log all zones in strip order.
+- Reject incompatible boards, undersized stock frame buffers, invalid levels, timeouts and unsupported ESPHome power controls.
+- Bound UART waits, power down on a stalled output, retain throttled updates and share a single encoded frame buffer between transmitters.
+- Skip idle sampling and redundant static rendering. Apply light correction to manual colors and keep long-running effects periodic.
+- Add host regression tests and an automated BK7238 build.
+
 ## 1.0.0 — 2026-12-20
 
 First release for the Action / Eurodomest HDMI Sync Box, second generation.

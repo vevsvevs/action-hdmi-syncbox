@@ -30,11 +30,17 @@ static void test_activity() {
   assert(!hdmi.update(UINT32_MAX - 15, true, 100));
   assert(!hdmi.update(0, true, 100));
   assert(hdmi.update(16, true, 100));
+  assert(hdmi.recently_confirmed(17));
   // An isolated capture after timeout starts acquisition from scratch.
   assert(!hdmi.update(116, true, 100));
   assert(!hdmi.update(130, true, 100));
   assert(hdmi.update(146, true, 100));
   assert(!hdmi.update(246, false, 100));
+  assert(!hdmi.recently_confirmed(246));
+  for (uint32_t i = 0; i < 3; ++i)
+    hdmi.update(300 + i, true, 3000);
+  assert(hdmi.recently_confirmed(651));
+  assert(!hdmi.recently_confirmed(652));
 }
 
 static void test_capture() {

@@ -10,7 +10,7 @@ Control the box through Home Assistant or its local web interface. HDMI lighting
 
 You can build the firmware on a computer with ESPHome or in Home Assistant with ESPHome Device Builder. Use **ESPHome 2026.11.0 or later**. The [installation guide](https://esphome.io/install/) and [getting started guide](https://esphome.io/install/getting-started/) cover both environments.
 
-Download the [project archive](https://github.com/vevsvevs/action-hdmi-syncbox/archive/refs/heads/main.zip) and place [hdmi_syncbox.yaml](hdmi_syncbox.yaml) in your ESPHome configuration directory. Keep the [components/hdmi_syncbox](components/hdmi_syncbox) folder at the same relative path alongside the YAML. Copy [secrets.yaml.example](secrets.yaml.example) to `secrets.yaml` or merge the missing entries into your existing file, then fill in your Wi-Fi credentials, fallback access point password and API encryption key.
+Download the [project archive](https://github.com/vevsvevs/action-hdmi-syncbox/archive/refs/heads/main.zip) and place [hdmi_syncbox.yaml](hdmi_syncbox.yaml) in your ESPHome configuration directory. Keep the [components/hdmi_syncbox](components/hdmi_syncbox) folder at the same relative path alongside the YAML. Copy [secrets.yaml.example](secrets.yaml.example) to `secrets.yaml` or merge the missing entries into your existing file, then fill in the Wi-Fi credentials, two distinct passwords for the fallback access point and web interface, and a device-specific API key. For a new device, generate a 32-byte key with `openssl rand -base64 32`. Keep your existing key when updating.
 
 ### First installation
 
@@ -24,17 +24,19 @@ If you prefer a wired installation, see matiserv’s [UART connection diagram](h
 
 ### Updating and connecting
 
-If the box already runs ESPHome, replace both the YAML and the entire `components/hdmi_syncbox` directory, keeping your device name, strip layout and credentials. In Device Builder, choose **hdmi-syncbox → Install → Wirelessly**.
+**Updating from 1.0.0.** Add a unique `syncbox_web_password` to `secrets.yaml`. Keep `syncbox_api_key`, the device name and the strip layout unchanged. Replace the YAML and the entire `components/hdmi_syncbox` directory together. In Device Builder, choose **hdmi-syncbox → Install → Wirelessly**. Native [ESPHome OTA](https://esphome.io/components/ota/esphome/#encryption) now requires encryption with the API key. Back up the key before updating.
 
-After installation, add the ESPHome device in Home Assistant or open its IP address in a browser. The supplied configuration encrypts the API connection but leaves the web interface and OTA updates without passwords, so keep the device on a trusted LAN.
+If you used nonzero **Color: mix** settings, check them after the update. Version 1.0.0 applied every pair in reverse. To reproduce the old colors, exchange the two values in each pair (R/G, R/B and G/B).
+
+After installation, add the ESPHome device in Home Assistant or open its IP address in a browser. Sign in as `admin` with `syncbox_web_password`. The [web interface](https://esphome.io/components/web_server/) uses HTTP Digest authentication without HTTPS. UDP RAW accepts packets from any reachable sender. Keep the box on a trusted LAN and do not forward its ports to the internet.
 
 ## Using the backlight
 
-Turn on **TV Backlight** and select **Ambilight**. When the box receives two valid UDP RAW packets within 400 ms, it gives the network source priority and pauses HDMI image processing. After one second without valid packets, the box returns to HDMI if a signal is available. Black frames still count as an active stream, so stop the sender to release priority.
+Turn on **TV Backlight** and select **Ambilight**. When the box receives two valid UDP RAW packets within 400 ms, it gives the network source priority and pauses HDMI image processing. After one second without valid packets, HDMI processing resumes. If the box recently confirmed a signal, it holds the last color until the next HDMI frame, for up to 350 ms from the last confirmation. Black frames still count as an active stream, so stop the sender to release priority.
 
 When neither input is available, the strip displays its saved light color until a source returns. To keep a steady color regardless of video activity, turn off the Ambilight effect.
 
-A short press of the physical button toggles the light. **Holding the button for 10 seconds triggers a factory reset, including saved Wi-Fi settings.**
+A short press of the physical button toggles the light. **Holding the button for 10 seconds triggers a factory reset, including saved Wi-Fi settings.** This reset is available only on the physical button.
 
 ## Strip and UDP RAW setup
 
@@ -50,7 +52,7 @@ Start at 30 or 60 FPS. If you use smoothing and color correction on the box, dis
 
 The box can respond faster to sudden changes in the picture. **Ambilight cut detection** sets the sensitivity and **Ambilight cut boost** controls how much the box shortens smoothing and interpolation during the change. Both controls range from 0 to 10, with defaults of 5 and 8 respectively. Set detection to zero to disable recognition, or boost to zero to keep normal transition timing.
 
-**Ambilight interpolation** creates intermediate colors between frames and adapts the transition duration to the input frame rate. **Ambilight dithering** helps reproduce subtle shades at low brightness. The box selects the output rate automatically from the zone count and hides either control if the rate is too low for that feature. Smoothing remains available at every supported strip length.
+**Ambilight interpolation** creates intermediate colors between frames and adapts the transition duration to the input frame rate. **Ambilight dithering** helps reproduce subtle shades at low brightness. The box selects the output rate from the zone count and strip reset time and hides either control if the rate is too low for that feature. Smoothing remains available at every supported strip length.
 
 **Color** settings apply to both inputs. Start with black and white levels, adjust RGB balance on a neutral white image, then fine-tune gamma and saturation. Gamma B multiplies the common gamma for blue, while channel mixing adjusts saturated colors and preserves neutral grays.
 
@@ -58,9 +60,11 @@ The box can respond faster to sudden changes in the picture. **Ambilight cut det
 
 ## Diagnostics
 
-If the backlight stays in standby, check **Ambilight source** and **HDMI signal**. The first shows the active source, while the second indicates HDMI capture activity even when UDP takes priority. To check the HDMI zone layout, temporarily enable **HDMI section log** and inspect the zone colors in the ESPHome log.
+If the backlight stays in standby, check **Ambilight source** and **HDMI signal**. The first shows the active source, while the second indicates HDMI capture activity even when UDP takes priority. To check the HDMI zone layout, temporarily enable **HDMI section log** and inspect the zone colors in the ESPHome log. The log follows the physical strip order. L, T, R and B identify the sides, with indices starting at zero.
 
 **Input FPS** and **Average color** are disabled by default in Home Assistant. If the backlight occasionally lags despite a stable average FPS, check the sender’s Wi-Fi band and access point. Short gaps between packets can be hard to spot in an average.
+
+To run the hardware-independent tests from the project root, use `g++ -std=c++17 tests/test_firmware.cpp -o /tmp/test_firmware && /tmp/test_firmware`. The tests cover input timeouts, frame validation, interpolation, smoothing and dithering. A successful build still needs a check on the box for actual strip timing and signal quality.
 
 ## Credits and license
 
